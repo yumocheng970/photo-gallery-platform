@@ -35,6 +35,7 @@ A photographer uploads 1-N photos, then calls `POST /api/albums/{albumId}/finali
 - Photo: `PENDING_UPLOAD -> UPLOADED -> PROCESSED`, allowing `PENDING_UPLOAD -> PROCESSED` when `/complete` is skipped. Define `FAILED` and recovery behavior when implemented; do not set `FAILED` merely because one transient invocation failed, and never regress `PROCESSED` because a late `/complete` request arrived.
 - `PHOTOGRAPHER` owns albums; `CLIENT` sees only explicitly granted galleries. Use Spring Security/JWT and server-side per-album authorization, not merely a client-provided user ID. The gallery-service must re-check authorization even when traffic passes through the gateway. Keep S3 Block Public Access enabled.
 - Minimal tables: `users`, `albums`, `album_access` or revocable share grants, `photos`, `processed_events`, `outbox_events`, `notification_deliveries`. Add indexes and uniqueness constraints for event IDs, S3 keys, and one `album.ready` event per finalized album.
+  - *Decision (Phase 1 plan):* `notification_deliveries` lives in a **separate database owned by `notification-worker`** (same Postgres instance, its own Flyway), because the worker must not write to the gallery database.
 - Expire unused `PENDING_UPLOAD` rows/objects safely; implement safe deletion for originals and derived assets, including processing races.
 
 ### 3.4 Suggested API surface
@@ -49,8 +50,12 @@ A photographer uploads 1-N photos, then calls `POST /api/albums/{albumId}/finali
 | POST | `/api/albums/{albumId}/finalize` | Freeze album content and check readiness |
 | GET | `/api/albums/{albumId}/photos` | Paginated; authorized, watermark URL only for clients |
 | GET | `/api/photos/{photoId}/status` | Useful for UI polling |
+| POST | `/api/albums/{albumId}/access` | Body `{clientUsername}`; owner only; grants a `CLIENT` read access (idempotent; re-activates a revoked grant). Added in Phase 1: the client-gallery journey needs a way to grant access. |
+| DELETE | `/api/photos/{photoId}` | Owner only; only `PENDING_UPLOAD` photos in a `DRAFT` album. Added in Phase 1 so an abandoned upload cannot block `finalize` forever (expiry is deferred). |
 
 Avoid inventing additional endpoints unless a feature or test requires them.
+
+**Consequence of `DELETE /api/photos/{photoId}` for Phase 3 (required):** the deleted photo's presigned PUT URL stays usable until it expires, so its original can still land in S3 after the row is gone, and Lambda may process it. The `photo.processed` consumer **must discard (log + acknowledge, no DB change) events whose `photoId`/`uploadId` does not match an existing photo row**, including deleted photos. Those orphaned `originals/` and `processed/` objects are cleaned up by the (deferred) reconciliation job, not by the consumer.
 
 ## 4. Components and repository layout
 
@@ -101,7 +106,7 @@ Choose Maven multi-module with a root `pom.xml`. `common-events` defines event s
 ### Reliability rules
 
 1. Expect **at-least-once delivery** from S3 events and Kafka consumer processing. Implement idempotence with DB constraints/transactional dedupe; do not promise exactly-once end-to-end delivery.
-2. `gallery-service` processes a Kafka event with one DB transaction in this exact lock order: **(a) lock album row first, (b) validate photo and upload identity, (c) insert dedupe marker with `INSERT ... ON CONFLICT (event_id) DO NOTHING`; if 0 rows were inserted, the event is a duplicate: skip (d)–(e), commit, and acknowledge.** Never insert plainly and catch the unique-violation exception: PostgreSQL then aborts the whole transaction and every later statement fails. **Continue with (d) update photo, (e) check finalized album READY and insert unique outbox row if ready (also via `ON CONFLICT DO NOTHING`)**. Commit the Kafka offset only after DB commit. If the DB transaction fails, retry rather than acknowledge. Duplicate event IDs must cause a no-op, not suppress a different legitimate upload attempt.
+2. `gallery-service` processes a Kafka event with one DB transaction in this exact lock order: **(a) lock album row first, (b) validate photo and upload identity (unknown or deleted photo → discard, commit and acknowledge with no state change; see §3.4), (c) insert dedupe marker with `INSERT ... ON CONFLICT (event_id) DO NOTHING`; if 0 rows were inserted, the event is a duplicate: skip (d)–(e), commit, and acknowledge.** Never insert plainly and catch the unique-violation exception: PostgreSQL then aborts the whole transaction and every later statement fails. **Continue with (d) update photo, (e) check finalized album READY and insert unique outbox row if ready (also via `ON CONFLICT DO NOTHING`)**. Commit the Kafka offset only after DB commit. If the DB transaction fails, retry rather than acknowledge. Duplicate event IDs must cause a no-op, not suppress a different legitimate upload attempt.
 3. Configure bounded retries/backoff and a dead-letter topic (`<topic>.DLT`) for poison records. Document replay and recovery procedures; DLT is not a substitute for fixing failed business operations.
 4. Kafka producer should use strong delivery settings (`acks=all`, `enable.idempotence=true`, bounded delivery timeout). Track producer failures; a photo that is processed in S3 but never registered in the DB must be discoverable/reconcilable.
 5. After MVP, implement a **reconciliation script/job**: identify photos whose original/processed S3 objects exist but DB status/events are missing, and safely replay/recover. This covers S3 notification gaps, Lambda retries, Kafka publishing failures, and client abandonment. During MVP, document this as a known reliability gap and provide a **manual local replay** procedure instead; do not claim automatic recovery from every lost event.

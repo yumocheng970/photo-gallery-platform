@@ -1,0 +1,42 @@
+# Phase 1 local dependencies only. Application containers are added in Phase 5.
+# Usage (from repo root):  docker compose --env-file .env -f deploy/compose.yaml up -d
+name: photo-gallery
+
+services:
+  postgres:
+    image: postgres:16.16
+    environment:
+      POSTGRES_DB: gallery
+      POSTGRES_USER: gallery
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD in .env}
+    ports:
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-5432}:5432"   # change if a host Postgres already uses 5432
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U gallery -d gallery"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  localstack:
+    # Pinned: 4.14.0 is the last semver release and starts without an auth token (verified 2026-11-20).
+    image: localstack/localstack:4.14.0
+    environment:
+      SERVICES: s3
+      # Validate SigV4 signatures, so a client that drops a signed header (e.g. If-None-Match) is rejected.
+      S3_SKIP_SIGNATURE_VALIDATION: "0"
+      S3_BUCKET: ${S3_BUCKET:-photo-gallery-local}
+      S3_CORS_ORIGIN: ${S3_CORS_ORIGIN:-http://localhost:5173}
+    ports:
+      - "127.0.0.1:4566:4566"
+    volumes:
+      - ./localstack/init-s3.sh:/etc/localstack/init/ready.d/init-s3.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "awslocal s3api head-bucket --bucket $${S3_BUCKET}"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+volumes:
+  pgdata:

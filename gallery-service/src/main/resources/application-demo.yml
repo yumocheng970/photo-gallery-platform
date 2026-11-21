@@ -1,0 +1,4 @@
+# Local demo profile: seeds demo users with DEMO_PASSWORD (required, no default).
+app:
+  demo:
+    password: ${DEMO_PASSWORD:}

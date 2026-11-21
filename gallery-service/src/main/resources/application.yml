@@ -1,0 +1,49 @@
+# gallery-service configuration. Secrets come from the environment; there are no committed defaults for them.
+spring:
+  application:
+    name: gallery-service
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:5432/gallery}
+    username: ${DB_USER:gallery}
+    password: ${DB_PASSWORD}
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: validate   # Flyway owns the schema; Hibernate only checks entities match it
+  flyway:
+    enabled: true
+
+server:
+  port: ${SERVER_PORT:8081}
+  shutdown: graceful
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health
+  endpoint:
+    health:
+      probes:
+        enabled: true
+
+app:
+  jwt:
+    secret: ${JWT_SECRET}        # base64, >= 32 bytes decoded. Generate: openssl rand -base64 32
+    issuer: ${JWT_ISSUER:photo-gallery}
+    ttl: ${JWT_TTL:PT1H}
+  s3:
+    bucket: ${S3_BUCKET:photo-gallery-local}
+    region: ${AWS_REGION:us-east-1}
+    endpoint: ${S3_ENDPOINT:}                 # empty = real AWS
+    presign-endpoint: ${S3_PRESIGN_ENDPOINT:} # empty = same as endpoint
+    path-style: ${S3_PATH_STYLE:false}
+    access-key: ${S3_EMULATOR_ACCESS_KEY:}    # LocalStack only; empty = default AWS credentials chain
+    secret-key: ${S3_EMULATOR_SECRET_KEY:}
+    presign-put-ttl: ${S3_PRESIGN_PUT_TTL:PT10M}
+    presign-get-ttl: ${S3_PRESIGN_GET_TTL:PT5M}
+  upload:
+    max-size-bytes: ${UPLOAD_MAX_SIZE_BYTES:26214400}   # 25 MiB
+    allowed-content-types:
+      - image/jpeg
+      - image/png
