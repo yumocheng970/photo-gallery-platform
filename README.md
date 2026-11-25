@@ -2,7 +2,7 @@
 
 A portfolio backend project. Photographers upload photos to private albums. Clients they invite see the finished gallery, and only as watermarked images.
 
-> **Status: Phase 1 of the MVP (backend foundation).** The image pipeline (Lambda), Kafka events, the gateway and Kubernetes are **not built yet**. The target design is described in [`CLAUDE.md`](CLAUDE.md) and [`docs/spec.md`](docs/spec.md). This README only describes what works today.
+> **Status: Phase 1 of the MVP (backend foundation) is complete, re-verified 2026-11-25.** The image pipeline (Lambda), Kafka events, the gateway and Kubernetes are **not built yet**. The target design is described in [`CLAUDE.md`](CLAUDE.md) and [`docs/spec.md`](docs/spec.md). This README only describes what works today.
 
 ## What works today
 

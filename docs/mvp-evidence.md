@@ -2,7 +2,13 @@
 
 What was **actually run**, with results. Things that are simulated or not yet verified are labeled as such.
 
-## Phase 1: repo foundation & backend (2026-11-20)
+## Phase 1: repo foundation & backend (2026-11-20) — COMPLETE
+
+### Re-verification (2026-11-25)
+- No code changes since commit `a057bea`. Re-ran `./mvnw -B verify` on the same WSL2 machine (Docker Engine 29.1.3).
+- Result: unit (surefire) **20 run, 0 failures, 0 errors**; integration (failsafe) **42 run, 0 failures, 0 errors**; `BUILD SUCCESS`. Per-class counts match the table below.
+- Reviewed against spec §3.1–3.4, §4, §6, §8: no Phase 1 gaps found. The deferred items (pending-upload expiry, revoke endpoint, reconciliation) are unchanged and listed in the README.
+- Phase 1 marked complete after the developer approved it on 2026-11-25.
 
 ### Environment
 - WSL2 Ubuntu 24.04, OpenJDK 21.0.13.1 (Ubuntu build; Temurin 21 is planned for the Phase 5 container images).
