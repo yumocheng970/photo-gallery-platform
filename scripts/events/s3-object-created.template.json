@@ -1,0 +1,29 @@
+{
+  "Records": [
+    {
+      "eventVersion": "2.1",
+      "eventSource": "aws:s3",
+      "awsRegion": "us-east-1",
+      "eventTime": "2026-11-25T10:00:00.000Z",
+      "eventName": "ObjectCreated:Put",
+      "userIdentity": { "principalId": "AWS:LOCAL-RUNNER" },
+      "requestParameters": { "sourceIPAddress": "127.0.0.1" },
+      "responseElements": { "x-amz-request-id": "LOCALRUNNER", "x-amz-id-2": "LOCALRUNNER" },
+      "s3": {
+        "s3SchemaVersion": "1.0",
+        "configurationId": "originals-to-image-lambda",
+        "bucket": {
+          "name": "__BUCKET__",
+          "ownerIdentity": { "principalId": "LOCAL" },
+          "arn": "arn:aws:s3:::__BUCKET__"
+        },
+        "object": {
+          "key": "__KEY__",
+          "size": 0,
+          "eTag": "00000000000000000000000000000000",
+          "sequencer": "0000000000000000"
+        }
+      }
+    }
+  ]
+}

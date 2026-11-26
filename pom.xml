@@ -23,7 +23,9 @@
     <name>Photo Gallery Delivery Platform</name>
 
     <modules>
+        <module>common-events</module>
         <module>gallery-service</module>
+        <module>image-lambda</module>
     </modules>
 
     <properties>
@@ -32,6 +34,12 @@
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <!-- Not managed by Spring Boot; pinned explicitly. -->
         <aws-sdk.version>2.59.6</aws-sdk.version>
+        <!-- image-lambda only (verified on Maven Central 2026-11-25). -->
+        <aws-lambda-java-core.version>1.4.1</aws-lambda-java-core.version>
+        <aws-lambda-java-events.version>3.16.1</aws-lambda-java-events.version>
+        <aws-lambda-java-serialization.version>1.4.1</aws-lambda-java-serialization.version>
+        <thumbnailator.version>0.4.21</thumbnailator.version>
+        <maven-shade-plugin.version>3.6.2</maven-shade-plugin.version>
     </properties>
 
     <dependencyManagement>
@@ -43,12 +51,42 @@
                 <type>pom</type>
                 <scope>import</scope>
             </dependency>
+            <dependency>
+                <groupId>com.photogallery</groupId>
+                <artifactId>common-events</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.amazonaws</groupId>
+                <artifactId>aws-lambda-java-core</artifactId>
+                <version>${aws-lambda-java-core.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.amazonaws</groupId>
+                <artifactId>aws-lambda-java-events</artifactId>
+                <version>${aws-lambda-java-events.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.amazonaws</groupId>
+                <artifactId>aws-lambda-java-serialization</artifactId>
+                <version>${aws-lambda-java-serialization.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>net.coobird</groupId>
+                <artifactId>thumbnailator</artifactId>
+                <version>${thumbnailator.version}</version>
+            </dependency>
         </dependencies>
     </dependencyManagement>
 
     <build>
         <pluginManagement>
             <plugins>
+                <plugin>
+                    <groupId>org.apache.maven.plugins</groupId>
+                    <artifactId>maven-shade-plugin</artifactId>
+                    <version>${maven-shade-plugin.version}</version>
+                </plugin>
                 <!-- Unit tests (*Test) run in surefire; Docker-backed integration tests (*IT) run in failsafe. -->
                 <plugin>
                     <groupId>org.apache.maven.plugins</groupId>

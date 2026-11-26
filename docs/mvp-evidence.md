@@ -100,3 +100,98 @@ On SIGTERM, the app shut down cleanly (JPA and Hikari closed).
 - **Real:** PostgreSQL and the Flyway migration, row locking, the JWT auth flow, and S3 API calls against LocalStack (presign, PUT, HeadObject, GET, conditional write, SigV4 validation).
 - **Simulated:** the `PROCESSED` photo state and the `READY` album state are set with SQL in tests, standing in for the Phase 3 consumer. No Lambda, no Kafka.
 - **Not verified:** real AWS S3 behaviour, and Block Public Access / CORS enforcement. The settings are configured in LocalStack but not tested.
+
+## Phase 2: image pipeline (2026-11-25/26) — COMPLETE (approved 2026-11-26, with CMYK rejection added)
+
+### What was built
+- `common-events` (new): `PhotoProcessedEvent` (schema v1), `EventIds.stable(photoId, uploadId, eventType)` (name-based UUID), `Topics`. No runtime dependencies, no entities, no logic.
+- `image-lambda` (new, plain Java 21, no Spring): `S3ObjectCreatedHandler` → `BatchProcessor` → `PhotoProcessor` → `ImageDecoder` / `ImageRenderer` / `Watermark` → `ObjectStorage` (S3) → `ProcessedEventPublisher`.
+- `LoggingProcessedEventPublisher` is a **local placeholder only**. It logs the event with `"transport":"NONE: Phase 2 logging placeholder, not sent to Kafka"`. **No Kafka exists in Phase 2.**
+- `scripts/run-image-lambda.sh` + `scripts/events/s3-object-created.template.json`: local invocation of the real handler class with a real-format S3 notification.
+- `scripts/fixtures/generate_image_fixtures.py`: regenerates the committed fixtures and the watermark PNG (Pillow 11.3.0, dev-time only).
+- Shaded jar `image-lambda/target/image-lambda-0.1.0-SNAPSHOT.jar` (≈18.7 MB) is **built, not deployed**.
+
+### Pinned versions added (checked on Maven Central 2026-11-25)
+| Component | Version |
+|---|---|
+| aws-lambda-java-core | 1.4.1 |
+| aws-lambda-java-events | 3.16.1 |
+| aws-lambda-java-serialization | 1.4.1 (the runtime's S3Event JSON deserializer; used by LocalRunner and tests) |
+| Thumbnailator | 0.4.21 |
+| maven-shade-plugin | 3.6.2 |
+| AWS SDK v2 (`s3` + `url-connection-client`) | 2.59.6 (unchanged) |
+
+### `./mvnw -B clean verify` (2026-11-26, all modules, final run after the CMYK change)
+```
+common-events    unit 8
+gallery-service  unit 20, integration 42   (unchanged from Phase 1)
+image-lambda     unit 98, integration 6
+Total: 126 unit + 48 integration, 0 failures, 0 errors. BUILD SUCCESS
+```
+(The first Phase 2 run, before the CMYK change, was 119 unit + 48 integration, all passing.)
+`ImageLambdaLocalStackIT` uses LocalStack 4.14.0 with `S3_SKIP_SIGNATURE_VALIDATION=0` and the production `S3Client` factory.
+
+### What the tests prove
+- **EXIF orientation with real JPEG fixtures.** The 8 fixtures `orientation-{1..8}.jpg` were written by Pillow with a real EXIF Orientation tag (big-endian TIFF). The expected upright size and corner position come from Pillow's `ImageOps.exif_transpose`, an independent implementation; they are not hand-written.
+  - All 8 orientations match.
+  - A separate test proves **plain `ImageIO.read` does NOT apply orientation**: `orientation-6.jpg` still decodes as 120×80 with the block top-left.
+  - The little-endian EXIF parser path and truncated or lying segments are covered with bytes built in the tests. Malformed EXIF falls back to orientation 1 and never rejects the photo.
+- **Limits before full decode.**
+  - A 45-byte PNG declaring 100,000×100,000 pixels is rejected as `DIMENSIONS_TOO_LARGE` from IHDR alone, in under 2 s, with no out-of-memory error.
+  - 9,000×9,000 is rejected as `PIXEL_LIMIT_EXCEEDED` (default 40 MP).
+  - Object size is checked by HeadObject **and** again while reading, so a body larger than HeadObject claimed is still caught.
+- **Format from bytes, not the declared type.** GIF, text and empty bodies give `UNSUPPORTED_FORMAT`. A PNG uploaded as `image/jpeg` is processed. Truncated JPEG and PNG files give `DECODE_FAILED`; ImageIO's "premature end" warnings are treated as corruption.
+- **Outputs.**
+  - Sizes: 400 and 2048 longest side, aspect ratio kept, never upscaled.
+  - Both outputs carry the watermark (the pixel difference is measured in the watermark band and absent in the corners).
+  - No EXIF/APP1 segment in the outputs, so GPS and camera data are stripped.
+  - `Content-Type: image/jpeg`; written only under `processed/`; the original's ETag is unchanged.
+- **Ordering.** The operation log is exactly `head → get → put preview → put watermarked → publish`. If either write fails, nothing is published.
+- **Duplicates and retries.**
+  - A duplicate event rewrites the same two keys (object count unchanged) and republishes the same `eventId`.
+  - If the publish fails, the handler throws; the retry republishes the same `eventId`.
+- **Batches with partial failure** (unit test with fakes, and IT against LocalStack with fault injection around the real S3 storage):
+  - Setup: 3 records, with a transient failure injected on record 2's second write.
+  - Attempt 1: records 1 and 3 are fully processed and published. Record 2 has only its preview and **no event**. The handler throws `RetryableBatchFailureException` naming only record 2's key.
+  - Attempt 2 (retry): everything completes, with 6 processed objects in total. Records 1 and 3 are republished with identical `eventId`s.
+- **Permanent rejections** never throw. A mixed batch retries only because of its transient record. Each rejection writes one structured JSON line with `photoId`, `uploadId`, `albumId`, `reason`, `detail`, `key`, `retryable:false` and `albumImpact`.
+
+### Manual smoke test (2026-11-26)
+Run against an isolated compose project (`-p pgp-smoke`, Postgres on 55432) with gallery-service under the `demo` profile. Afterwards it was torn down with `down -v`.
+
+| Step | Result |
+|---|---|
+| alice login, create album | 200, 201 |
+| request upload ×2 (3000×2000 JPEG with EXIF orientation 6; 20-byte text file named `fake.jpg`) | 201; signed headers `content-length`, `content-type`, `if-none-match` |
+| presigned PUT ×2 → LocalStack | 200, 200 |
+| `/complete` ×2 | both `UPLOADED` (HeadObject can't see the content; expected) |
+| `run-image-lambda.sh <real key>` | `photo.processed`: stored 3000x2000, `exifOrientation:6`, preview **267x400**, watermarked **1365x2048**; exit 0 |
+| same key again (duplicate) | same `eventId` `638d5ba2-…` |
+| `run-image-lambda.sh <fake key>` | `photo.rejected` `UNSUPPORTED_FORMAT` with photoId/uploadId; exit 0; no processed objects |
+| `run-image-lambda.sh processed/…` | `NOT_AN_ORIGINALS_KEY`, no S3 calls |
+| bucket listing | 2 originals + exactly 2 processed objects |
+| downloaded `watermarked.jpg` (viewed) | upright portrait, red marker moved from stored top-left to top-right, centred watermark |
+| DB `photos` | both still `UPLOADED`: nothing updates the DB until Phase 3 |
+
+### CMYK JPEGs: observed behaviour and the decision
+- **Observed:** the plan assumed ImageIO would fail on CMYK, but on JDK 21 it **decodes** the real Adobe CMYK fixture (a 4-band raster, no warnings). Converting to RGB gave (255,128,128) where Pillow gives (255,55,55), so the colours are approximate.
+- **Decision (developer, 2026-11-26):** reject explicitly rather than show approximate colours.
+  - `JpegHeader` reads the component count from the JPEG frame header (SOF) **before decoding**. Four components means CMYK or Adobe YCCK, which is rejected as **`UNSUPPORTED_COLOR_SPACE`**.
+  - Tests:
+    - the CMYK fixture is rejected
+    - a separate test documents that plain ImageIO *would* decode it (so the rejection is a deliberate choice)
+    - greyscale (1-component) and RGB JPEGs are still accepted
+    - the processor writes a `photo.rejected` log line with `photoId`, `uploadId` and `UNSUPPORTED_COLOR_SPACE`
+  - YCCK has no separate fixture. It is covered by the same 4-component rule, not tested on its own.
+
+### Real vs simulated in Phase 2
+- **Real:** image decoding, orientation, resizing, watermarking and encoding; S3 HeadObject, GetObject and PutObject against LocalStack; the event JSON format parsed by the Lambda runtime's serializer library; a presigned upload through the real gallery-service.
+- **Local stand-ins:** `LocalRunner` invokes the handler in a plain JVM. Lambda's retry is simulated by invoking the handler again with the same event. The publisher is a logging placeholder (and a recording double in tests).
+- **Not verified:** the AWS Lambda runtime, the S3 → Lambda trigger, the async retry count and on-failure destination, Lambda memory and timeout sizing, cold-start time, and real AWS S3. All of these belong to Phase 7-lite.
+
+### Known gaps carried forward
+- **To evaluate in Phase 3 (no architecture change without approval):** whether to add a `photo.rejected` event and a visible `FAILED` photo state, so an owner can see and fix a rejected photo instead of the album silently staying FINALIZING.
+- **Rejected photos have no visible state.** A permanently rejected photo produces no event, so a finalized album that contains it **stays FINALIZING** until a recovery path exists: a FAILED state or `photo.rejected` event (Phase 3 or later), or reconciliation (deferred). The owner sees it only in logs today.
+- **Persistent transient failures:** after Lambda's retries are exhausted, a record goes to the on-failure destination (Phase 7-lite). The photo can then have S3 outputs but no event. That gap belongs to reconciliation (deferred).
+- **Memory: ESTIMATE ONLY, NOT MEASURED.** The estimated peak is about 7 bytes per pixel (3-byte JPEG raster plus one 4-byte RGB copy), so **about 280 MB for a 40 MP image**, plus the resized copies and JVM overhead. That figure is arithmetic, not a measurement. Before setting the Lambda's memory in Phase 7-lite, measure real peak heap and RSS for the largest allowed image locally, and the function's `Max Memory Used` in the Lambda REPORT log on AWS.
+- **Output bytes:** keys and event IDs are deterministic. Output bytes were identical within one JVM in tests; that is not claimed across JDK versions.

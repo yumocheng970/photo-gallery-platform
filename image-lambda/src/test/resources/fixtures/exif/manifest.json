@@ -1,0 +1,50 @@
+{
+  "orientation-1.jpg": {
+    "orientation": 1,
+    "width": 120,
+    "height": 80,
+    "redCorner": "top-left"
+  },
+  "orientation-2.jpg": {
+    "orientation": 2,
+    "width": 120,
+    "height": 80,
+    "redCorner": "top-right"
+  },
+  "orientation-3.jpg": {
+    "orientation": 3,
+    "width": 120,
+    "height": 80,
+    "redCorner": "bottom-right"
+  },
+  "orientation-4.jpg": {
+    "orientation": 4,
+    "width": 120,
+    "height": 80,
+    "redCorner": "bottom-left"
+  },
+  "orientation-5.jpg": {
+    "orientation": 5,
+    "width": 80,
+    "height": 120,
+    "redCorner": "top-left"
+  },
+  "orientation-6.jpg": {
+    "orientation": 6,
+    "width": 80,
+    "height": 120,
+    "redCorner": "top-right"
+  },
+  "orientation-7.jpg": {
+    "orientation": 7,
+    "width": 80,
+    "height": 120,
+    "redCorner": "bottom-right"
+  },
+  "orientation-8.jpg": {
+    "orientation": 8,
+    "width": 80,
+    "height": 120,
+    "redCorner": "bottom-left"
+  }
+}
