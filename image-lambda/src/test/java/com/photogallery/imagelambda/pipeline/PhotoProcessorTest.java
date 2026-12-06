@@ -179,7 +179,7 @@ class PhotoProcessorTest {
         storage.putOriginal(key, new byte[(int) limits.maxObjectBytes() + 1]);
         assertThat(processor.process(BUCKET, key)).isEqualTo(Outcome.REJECTED);
         assertThat(onlyRejectionLine().get("reason").asText()).isEqualTo("OBJECT_TOO_LARGE");
-        assertThat(ops).containsExactly("head " + key); // never fetched the body
+        assertThat(ops).containsExactly("head " + key, "publish-rejected " + photo + " OBJECT_TOO_LARGE"); // never fetched the body
     }
 
     @Test
@@ -196,7 +196,8 @@ class PhotoProcessorTest {
         JsonNode line = onlyRejectionLine();
         assertThat(line.get("reason").asText()).isEqualTo("NOT_AN_ORIGINALS_KEY");
         assertThat(line.get("photoId").isNull()).isTrue();
-        assertThat(ops).isEmpty(); // not even a HeadObject
+        assertThat(ops).isEmpty(); // not even a HeadObject, and no event: nothing identifies a photo
+        assertThat(publisher.rejected()).isEmpty();
     }
 
     @Test
@@ -204,7 +205,32 @@ class PhotoProcessorTest {
         storage.putOriginal(key, TestImages.jpeg(100, 100));
         assertThat(processor.process("someone-elses-bucket", key)).isEqualTo(Outcome.REJECTED);
         assertThat(onlyRejectionLine().get("reason").asText()).isEqualTo("WRONG_BUCKET");
-        assertThat(ops).isEmpty();
+        assertThat(ops).isEmpty(); // no S3 call and no event for a bucket that is not ours
+        assertThat(publisher.rejected()).isEmpty();
+    }
+
+    @Test
+    void identifiableRejectionIsPublishedAsPhotoRejectedWithStableId() throws Exception {
+        storage.putOriginal(key, "this is not an image".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        assertThat(processor.process(BUCKET, key)).isEqualTo(Outcome.REJECTED);
+        assertThat(publisher.rejected()).singleElement().satisfies(e -> {
+            assertThat(e.photoId()).isEqualTo(photo);
+            assertThat(e.reason()).isEqualTo("UNSUPPORTED_FORMAT");
+            assertThat(e.originalKey()).isEqualTo(key);
+            assertThat(e.eventId()).isEqualTo(com.photogallery.events.EventIds.stable(photo, e.uploadId(), "photo.rejected"));
+        });
+        assertThat(publisher.published()).isEmpty();
+        assertThat(ops).noneMatch(op -> op.startsWith("put"));
+    }
+
+    @Test
+    void failedRejectedPublishIsTransient_soLambdaRetries() throws Exception {
+        storage.putOriginal(key, "this is not an image".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        publisher.failPublishes(photo, 1);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> processor.process(BUCKET, key))
+                .isInstanceOf(IllegalStateException.class);
+        assertThat(processor.process(BUCKET, key)).isEqualTo(Outcome.REJECTED); // the retry publishes it
+        assertThat(publisher.rejected()).hasSize(1);
     }
 
     private void assertNothingWrittenOrPublished() {

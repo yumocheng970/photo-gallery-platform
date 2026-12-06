@@ -13,6 +13,7 @@ public record PhotoView(
         UUID id,
         PhotoStatus status,
         String originalFilename,
+        String failureReason,
         Instant createdAt,
         String originalUrl,
         String previewUrl,

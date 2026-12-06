@@ -36,11 +36,13 @@ public class FinalizeService {
     private final PhotoRepository photos;
     private final AlbumAuthorizer authorizer;
     private final UploadVerifier uploadVerifier;
+    private final AlbumReadiness readiness;
     private final TransactionTemplate tx;
     private final Clock clock;
 
     public FinalizeService(AlbumRepository albums, PhotoRepository photos, AlbumAuthorizer authorizer,
-                           UploadVerifier uploadVerifier, TransactionTemplate tx, Clock clock) {
+                           UploadVerifier uploadVerifier, AlbumReadiness readiness, TransactionTemplate tx, Clock clock) {
+        this.readiness = readiness;
         this.albums = albums;
         this.photos = photos;
         this.authorizer = authorizer;
@@ -64,6 +66,12 @@ public class FinalizeService {
         List<Photo> current = photos.findByAlbumIdOrderByCreatedAtAscIdAsc(albumId);
         if (current.isEmpty()) {
             throw new ConflictException("ALBUM_EMPTY", "Album has no photos; upload at least one before finalizing");
+        }
+
+        List<UUID> failed = current.stream().filter(p -> p.getStatus() == PhotoStatus.FAILED).map(Photo::getId).toList();
+        if (!failed.isEmpty()) {
+            throw new ConflictException("PHOTOS_FAILED",
+                    "These photos could not be processed; delete them (and re-upload if needed) before finalizing: " + failed);
         }
 
         Map<UUID, UUID> snapshot = new LinkedHashMap<>();
@@ -109,8 +117,13 @@ public class FinalizeService {
                     p.markUploaded(ts);
                 }
             }
+            if (current.stream().anyMatch(p -> p.getStatus() == PhotoStatus.FAILED)) {
+                // A photo.rejected event committed between preflight and this lock.
+                throw new ConflictException("PHOTOS_FAILED", "A photo failed processing while finalizing; retry the request", true);
+            }
             album.freeze(current.size(), ts);
-            // Phase 3: the READY check + album.ready outbox insert happen here, inside this same transaction.
+            // Processing may already be complete (events arrived before finalize): decide READY under the same lock.
+            readiness.markReadyIfComplete(album);
             return AlbumResponse.of(album, current.size());
         });
     }

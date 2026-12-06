@@ -1,5 +1,6 @@
-# Phase 1 local dependencies only. Application containers are added in Phase 5.
-# Usage (from repo root):  docker compose --env-file .env -f deploy/compose.yaml up -d
+# Local dependencies: PostgreSQL, LocalStack (S3), Kafka (KRaft) + one-shot topic creation.
+# Usage (from repo root):  docker compose --env-file .env -f deploy/compose.yaml up -d --wait
+# Application services run on the host for the local demo (java -jar); Kubernetes manifests live in deploy/k8s.
 name: photo-gallery
 
 services:
@@ -9,10 +10,12 @@ services:
       POSTGRES_DB: gallery
       POSTGRES_USER: gallery
       POSTGRES_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD in .env}
+      NOTIFICATION_DB_PASSWORD: ${NOTIFICATION_DB_PASSWORD:?set NOTIFICATION_DB_PASSWORD in .env}
     ports:
       - "127.0.0.1:${POSTGRES_HOST_PORT:-5432}:5432"   # change if a host Postgres already uses 5432
     volumes:
       - pgdata:/var/lib/postgresql/data
+      - ./postgres/init-notifications.sh:/docker-entrypoint-initdb.d/10-notifications.sh:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U gallery -d gallery"]
       interval: 5s
@@ -38,5 +41,51 @@ services:
       timeout: 5s
       retries: 30
 
+  kafka:
+    # Single combined broker+controller in KRaft mode (no ZooKeeper). Same version as kafka-clients (Boot BOM).
+    # NO replication: a local demo broker, not a durability claim.
+    image: apache/kafka:3.9.2
+    environment:
+      CLUSTER_ID: "4L6g3nShT-eMCtK--X86sw"   # any base64url-encoded 16-byte UUID
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      # EXTERNAL: processes on the host (localhost:<KAFKA_HOST_PORT>). INTERNAL: other containers (kafka:29092).
+      # A client uses the address the broker ADVERTISES for the listener it connected to, so each kind of
+      # client needs a listener whose advertised address it can actually reach.
+      KAFKA_LISTENERS: INTERNAL://:29092,EXTERNAL://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:29092,EXTERNAL://localhost:${KAFKA_HOST_PORT:-9092}
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"  # topics come from kafka-init only; a typo fails loudly
+    ports:
+      - "127.0.0.1:${KAFKA_HOST_PORT:-9092}:9092"
+    volumes:
+      - kafkadata:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:29092 > /dev/null 2>&1"]
+      interval: 10s
+      timeout: 10s
+      retries: 12
+      start_period: 15s
+
+  kafka-init:
+    # One-shot: creates every topic (3 partitions, RF 1) and its DLT, then exits 0. Idempotent.
+    image: apache/kafka:3.9.2
+    depends_on:
+      kafka:
+        condition: service_healthy
+    volumes:
+      - ./kafka/create-topics.sh:/create-topics.sh:ro
+    entrypoint: ["/bin/bash", "/create-topics.sh", "kafka:29092"]
+    restart: "no"
+
 volumes:
   pgdata:
+  kafkadata:

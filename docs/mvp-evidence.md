@@ -195,3 +195,113 @@ Run against an isolated compose project (`-p pgp-smoke`, Postgres on 55432) with
 - **Persistent transient failures:** after Lambda's retries are exhausted, the **whole invocation event** (every record in it, including records that already succeeded) goes to the on-failure destination (Phase 7-lite). The photo can then have S3 outputs but no event. That gap belongs to reconciliation (deferred).
 - **Memory: ESTIMATE ONLY, NOT MEASURED.** The estimated peak is about 7 bytes per pixel (3-byte JPEG raster plus one 4-byte RGB copy), so **about 280 MB for a 40 MP image**, plus the resized copies and JVM overhead. That figure is arithmetic, not a measurement. Before setting the Lambda's memory in Phase 7-lite, measure real peak heap and RSS for the largest allowed image locally, and the function's `Max Memory Used` in the Lambda REPORT log on AWS.
 - **Output bytes:** keys and event IDs are deterministic. Output bytes were identical within one JVM in tests; that is not claimed across JDK versions.
+
+## Phase 3: Kafka business events (2026-12-06) — COMPLETE
+
+### What was built
+- **Compose:** `apache/kafka:3.9.2` in KRaft mode (one combined broker+controller, **no replication**), listeners
+  `EXTERNAL` (host, `localhost:${KAFKA_HOST_PORT}`) / `INTERNAL` (`kafka:29092`, other containers) / `CONTROLLER`,
+  `auto.create.topics.enable=false`, and a one-shot `kafka-init` that creates `photo.processed`, `photo.rejected`,
+  `album.ready` and their `.DLT` topics (3 partitions, RF 1). Postgres first-start hook creates a separate
+  `notifications` database and role for notification-worker.
+- **common-events:** `PhotoRejectedEvent`, `AlbumReadyEvent` (v1), `EventIds.forAlbum`, DLT naming.
+- **image-lambda:** `KafkaProcessedEventPublisher` (key `albumId`, `acks=all`, idempotent producer, bounded
+  `delivery.timeout.ms`; each publish blocks for the broker ack and throws otherwise). Permanent rejections of an
+  identifiable upload now publish `photo.rejected`; a failed publish is transient (Lambda retries). The Phase 2
+  logging placeholder was removed.
+- **gallery-service:**
+  - Flyway `V2`: `FAILED` photo state (+ `failure_reason`, `failed_at`), `processed_events` (dedupe),
+    `outbox_events` (unique `(album_id, event_type)`, relay lease columns).
+  - `PhotoStatus` is now an explicit transition table (the ordinal comparison would have allowed `PROCESSED -> FAILED`).
+  - `PhotoEventService`: one transaction per event, in spec order: album `FOR UPDATE` → validate photo/upload
+    identity (unknown/deleted/older upload → discard + ack) → `INSERT … ON CONFLICT DO NOTHING` dedupe → transition
+    → READY decision + outbox insert. Contradicting keys / bad version / malformed JSON → `InvalidEventException`.
+  - `AlbumReadiness`: the single READY rule, used by both finalize and the consumer (both arrival orders).
+  - PROCESSED vs FAILED: mutually exclusive terminals; **"first wins" = first transition that commits under the album
+    lock**, not the first event produced (two topics, no cross-topic ordering). Conflicts are logged with
+    eventId/albumId/photoId/uploadId/current/attempted status/topic/partition/offset.
+  - Finalize returns 409 `PHOTOS_FAILED` while a FAILED photo exists; `DELETE /api/photos/{id}` also accepts FAILED
+    photos (DRAFT albums only). Owner-only `processedPhotoCount` / `failedPhotoCount` / `failureReason` in responses.
+  - Kafka error handling: `DefaultErrorHandler` + `DeadLetterPublishingRecoverer` → `<topic>.DLT` (same partition).
+    Retryable errors: bounded exponential backoff (prod 1s→8s, 4 retries). `InvalidEventException`: no retries.
+    `failIfSendResultIsError` + bounded wait: **the offset is committed as recovered only after the DLT ack**; a
+    failed DLT send re-seeks the record. Ack mode `record`: offset committed after the listener returned, i.e. after
+    the DB commit.
+  - `OutboxRelay`: lease-claim (`FOR UPDATE SKIP LOCKED`, short autocommit statement) → send with **no DB lock or
+    transaction held** → `published_at` only after the broker ack. Failed sends keep the row; the lease expiry is the
+    retry delay. At-least-once.
+- **notification-worker** (new Spring Boot module, own database + Flyway): consumes `album.ready` (group
+  `notification-album-ready`), dedupes on `(album_id, notification_type)` with `ON CONFLICT DO NOTHING`, commits,
+  then logs `NOTIFICATION delivered …`. Same retry/DLT policy (`album.ready.DLT`).
+- `scripts/replay-dlt.sh`: manual DLT → original-topic replay that keeps keys (one-time per replay group).
+
+### `./mvnw -B clean verify` (2026-12-06, all modules)
+```
+common-events        unit 12
+gallery-service      unit 22, integration 62
+image-lambda         unit 100, integration 8
+notification-worker  integration 2
+Total: 134 unit + 72 integration, 0 failures, 0 errors, 0 skipped. BUILD SUCCESS
+```
+In that run `PhotoEventServiceIT` reported 605 s. Cause: the WSL2 VM was suspended for ~10 minutes (`systemd-resolved`
+logged "Clock change detected" at the exact second logging resumed; every Kafka consumer simultaneously reported a
+session timeout). Re-run of the class alone: 11/11 passed in 20.3 s.
+
+New integration tests (real Postgres 16.16 + real `apache/kafka:3.9.2` with auto-create off, LocalStack):
+- `PhotoEventServiceIT` (11): apply/duplicate/discard (unknown album, deleted photo, older uploadId), contradicting
+  keys rolled back, processing-before-finalize and finalize-before-processing, FAILED in DRAFT (409 → delete →
+  READY), FAILED after finalize (stays FINALIZING, owner counts, client sees nothing), first-committed-wins in both
+  orders, late `/complete`, and a **concurrent finalize vs last event race** (20 iterations; READY and exactly one
+  outbox row every iteration; finalize decided READY in 4, 10 and 6 of 20 iterations in three runs, so both branches ran).
+- `KafkaPipelineIT` (7): events through Kafka → READY → `album.ready` on the topic (key = albumId) and
+  `published_at` set; 4 duplicate deliveries → 1 dedupe row; `photo.rejected` → FAILED; malformed JSON → DLT with
+  `kafka_dlt-*` headers and the next record on the same partition still processed; schema v2 and a
+  bad `photo.rejected` → DLT; **real DB fault injection** (a trigger raising SQLSTATE 40001, attempt counter in a
+  sequence because `nextval` survives rollback): 2 failures then success → applied, no DLT; persistent failure →
+  exactly 3 attempts (1 + 2 test retries) → DLT, offset committed, nothing half-applied.
+- `DeadLetterFailureIT` (1): the DLT topic is deleted (auto-create off), a poison record is sent with a valid record
+  behind it on the same partition. For 8 s the committed offset stays ≤ the poison offset and the valid record is
+  not processed (5 failed DLT attempts in the log, every ~2 s). After the DLT is recreated: the poison is
+  dead-lettered **exactly once**, the valid record is processed, the offset moves past both.
+- `OutboxRelayIT` (1): a row for a missing topic stays unpublished with `last_error`, then publishes once the topic exists.
+- `KafkaProcessedEventPublisherIT` (2): both event types land on their topics keyed by albumId; an unreachable broker
+  throws `EventPublishException` within the timeout instead of reporting success.
+- `NotificationWorkerIT` (2): 3 copies of one `album.ready` → 1 row, 1 `NOTIFICATION delivered` line, group id is
+  `notification-album-ready`; malformed record → `album.ready.DLT`.
+
+### End-to-end smoke test on the compose stack (2026-12-06)
+Isolated project `pgp-smoke` (Postgres on 55432, Kafka on 19092 because the host already uses 5432/9092), jars run
+on the host (gallery-service `demo` profile on 8081, notification-worker on 8082), `scripts/demo.sh` with
+`API=http://localhost:8081`. **DEMO PASSED** — every step:
+login ×3; create album; grant; 401 unauthenticated / 401 garbage JWT / 404 other photographer / 403 client upload;
+presigned PUT 200, overwrite 412; fake JPEG uploaded; `/complete` 200; local handler invocation published
+`photo.processed` (good) and `photo.rejected UNSUPPORTED_FORMAT` (fake) to Kafka; consumer → PROCESSED and FAILED
+(`failureReason=UNSUPPORTED_FORMAT`); client sees 0 photos; finalize 409 `PHOTOS_FAILED`; delete FAILED 204;
+finalize 200 with status READY (all photos already processed); upload into finalized album 409; notification-worker
+logged `NOTIFICATION delivered … albumId=<album>`; client lists 1 photo without `originalUrl`, downloads
+`watermarked.jpg` (JPEG); other photographer 404.
+
+DB afterwards: `processed_events` 1× processed + 1× rejected; one `album.ready` outbox row, published, `attempts=1`;
+one `notification_deliveries` row; consumer lag 0 on every partition.
+
+**Bug found by this check and fixed:** notification-worker's consumer group was `album-ready` (Spring Kafka uses the
+listener `id` as the group id unless `groupId` is set). Fixed, and `NotificationWorkerIT` now asserts the group name.
+
+**DLT replay verified:** an already-applied `photo.processed` record was copied into `photo.processed.DLT` and
+`scripts/replay-dlt.sh photo.processed` replayed it: same key → same partition, gallery-service logged
+`photo event duplicate` (no state change); a second replay found nothing new.
+
+### Real vs simulated in Phase 3
+- **Real:** Kafka broker (KRaft) in compose and Testcontainers, producer acks, consumer groups/offsets, DLT topics,
+  Postgres row locks/dedupe/outbox, notification dedupe.
+- **Local stand-in:** image processing still runs as a plain-JVM invocation of the Lambda handler
+  (`run-image-lambda.sh`), now publishing to real Kafka.
+- **Not verified:** multi-broker durability (single broker, RF 1), Lambda → Kafka networking on AWS (Phase 7-lite).
+
+### Known gaps carried forward
+- A FINALIZING album with a FAILED photo has no recovery path (documented; owner sees `failedPhotoCount`).
+- Retries are blocking per partition; a DB outage longer than the retry budget (~15 s) dead-letters valid events,
+  which then need `replay-dlt.sh` after the cause is fixed. No DLT monitoring/alerting yet.
+- Notification order is "dedupe-commit, then log": a crash between the two loses one notification (never duplicates).
+- Outbox relay is at-least-once (lease expiry or crash after the ack re-sends the same eventId).
+- Reconciliation (S3 objects without events, exhausted Lambda retries) is still deferred.

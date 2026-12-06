@@ -1,6 +1,10 @@
 package com.photogallery.gallery.album;
 
-/** DRAFT -> FINALIZING -> READY. Forward only; READY is decided in Phase 3 from validated photo.processed events. */
+/**
+ * DRAFT -> FINALIZING -> READY. Forward only. READY is decided from validated photo events in the DB, inside a
+ * transaction holding the album row lock (finalize or the photo-event consumer). An album containing a FAILED
+ * photo never becomes READY.
+ */
 public enum AlbumStatus {
     DRAFT,
     FINALIZING,

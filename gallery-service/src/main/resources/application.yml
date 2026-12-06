@@ -12,6 +12,25 @@ spring:
       ddl-auto: validate   # Flyway owns the schema; Hibernate only checks entities match it
   flyway:
     enabled: true
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+    consumer:
+      auto-offset-reset: earliest       # a new group must not skip events already in the topic
+      enable-auto-commit: false         # offsets are committed by the container, after the listener returns
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+    producer:                           # used by the outbox relay and for dead-letter records
+      acks: all
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.apache.kafka.common.serialization.StringSerializer
+      properties:
+        enable.idempotence: true
+        delivery.timeout.ms: ${KAFKA_DELIVERY_TIMEOUT_MS:30000}
+        request.timeout.ms: 10000
+        max.block.ms: ${KAFKA_MAX_BLOCK_MS:10000}
+    listener:
+      ack-mode: record                  # commit each record's offset right after its DB transaction committed
+      concurrency: 3                    # one consumer thread per partition
 
 server:
   port: ${SERVER_PORT:8081}
@@ -42,6 +61,19 @@ app:
     secret-key: ${S3_EMULATOR_SECRET_KEY:}
     presign-put-ttl: ${S3_PRESIGN_PUT_TTL:PT10M}
     presign-get-ttl: ${S3_PRESIGN_GET_TTL:PT5M}
+  kafka:
+    photo-group-id: ${KAFKA_PHOTO_GROUP_ID:gallery-photo-status}
+    retry:
+      max-retries: 4                    # 1 attempt + 4 retries (~1s, 2s, 4s, 8s), then the DLT
+      initial-interval: PT1S
+      multiplier: 2.0
+      max-interval: PT10S
+      dlt-send-timeout: PT15S
+  outbox:
+    poll-interval: PT1S
+    lease: PT15S
+    batch-size: 50
+    send-timeout: PT15S
   upload:
     max-size-bytes: ${UPLOAD_MAX_SIZE_BYTES:26214400}   # 25 MiB
     allowed-content-types:

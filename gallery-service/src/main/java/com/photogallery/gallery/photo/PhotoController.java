@@ -41,6 +41,6 @@ public class PhotoController {
     @ResponseStatus(HttpStatus.NO_CONTENT)
     @PreAuthorize("hasRole('PHOTOGRAPHER')")
     public void delete(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID photoId) {
-        lifecycle.deletePending(photoId, CurrentUser.from(jwt));
+        lifecycle.deletePhoto(photoId, CurrentUser.from(jwt));
     }
 }

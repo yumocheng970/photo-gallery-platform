@@ -1,6 +1,7 @@
 package com.photogallery.imagelambda.pipeline;
 
 import com.photogallery.events.PhotoProcessedEvent;
+import com.photogallery.events.PhotoRejectedEvent;
 import com.photogallery.imagelambda.RejectedException;
 import com.photogallery.imagelambda.RejectionReason;
 import com.photogallery.imagelambda.image.DecodedImage;
@@ -21,8 +22,9 @@ import java.util.Optional;
 /**
  * Processes ONE original object. Two kinds of failure, handled differently:
  * <ul>
- *   <li><b>Permanent</b> ({@link RejectedException}): logged as {@code photo.rejected} with ids and a reason code,
- *       then reported as {@link Outcome#REJECTED}. Retrying cannot help, so it is not thrown.</li>
+ *   <li><b>Permanent</b> ({@link RejectedException}): logged with ids and a reason code, published as a
+ *       {@code photo.rejected} event when the key identifies an upload, then reported as {@link Outcome#REJECTED}.
+ *       Retrying cannot help, so it is not thrown.</li>
  *   <li><b>Transient</b> (any other exception: S3 errors, publish failure, unexpected bugs): propagates, so the
  *       batch fails and Lambda retries. A retry recomputes and overwrites the same two keys and republishes the same
  *       stable eventId, so it is safe.</li>
@@ -35,8 +37,8 @@ import java.util.Optional;
 public class PhotoProcessor {
 
     static final String ALBUM_IMPACT =
-            "No photo.processed event is sent. A finalized album containing this photo stays FINALIZING until a "
-                    + "recovery path (FAILED state / reconciliation) is implemented.";
+            "A photo.rejected event marks the photo FAILED. A DRAFT album cannot be finalized until the owner deletes it; "
+                    + "a FINALIZING album containing it never becomes READY (no recovery path in the MVP).";
 
     private final String bucket;
     private final ImageLimits limits;
@@ -71,6 +73,13 @@ public class PhotoProcessor {
             return Outcome.PROCESSED;
         } catch (RejectedException e) {
             logRejection(eventBucket, key, parsed.orElse(null), e);
+            // Only an identifiable upload in OUR bucket gets an event; a foreign key or bucket has nothing to mark.
+            // A publish failure propagates as transient: Lambda retries, and the rejection is re-evaluated.
+            if (parsed.isPresent() && e.reason() != RejectionReason.WRONG_BUCKET) {
+                OriginalKey o = parsed.get();
+                publisher.publish(PhotoRejectedEvent.of(o.albumId(), o.photoId(), o.uploadId(), o.key(),
+                        e.reason().name(), e.getMessage(), clock.instant()));
+            }
             return Outcome.REJECTED;
         }
     }

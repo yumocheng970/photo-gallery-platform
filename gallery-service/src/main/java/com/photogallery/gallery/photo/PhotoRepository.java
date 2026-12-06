@@ -15,4 +15,6 @@ public interface PhotoRepository extends JpaRepository<Photo, UUID> {
     Page<Photo> findByAlbumIdAndStatus(UUID albumId, PhotoStatus status, Pageable pageable);
 
     long countByAlbumId(UUID albumId);
+
+    long countByAlbumIdAndStatus(UUID albumId, PhotoStatus status);
 }

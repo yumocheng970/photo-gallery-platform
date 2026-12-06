@@ -4,7 +4,7 @@ package com.photogallery.imagelambda.pipeline;
 public enum Outcome {
     /** Both outputs written, then the event was published. */
     PROCESSED,
-    /** Permanent problem: logged as {@code photo.rejected}, acknowledged, no outputs, no event. */
+    /** Permanent problem: logged, published as {@code photo.rejected} when identifiable, no outputs. */
     REJECTED,
     /** Not an ObjectCreated record; nothing to do. */
     SKIPPED

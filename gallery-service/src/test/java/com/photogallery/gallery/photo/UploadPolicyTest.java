@@ -18,7 +18,9 @@ class UploadPolicyTest {
     private final UploadPolicy policy = new UploadPolicy(new AppProperties(
             new AppProperties.Jwt("x", "x", Duration.ofMinutes(1)),
             new AppProperties.S3("b", "us-east-1", null, null, false, null, null, Duration.ofMinutes(1), Duration.ofMinutes(1)),
-            new AppProperties.Upload(MAX, Set.of("image/jpeg", "image/png"))));
+            new AppProperties.Upload(MAX, Set.of("image/jpeg", "image/png")),
+            new AppProperties.Kafka("g", new AppProperties.Kafka.Retry(0, Duration.ofMillis(1), 1.0, Duration.ofMillis(1), Duration.ofSeconds(1))),
+            new AppProperties.Outbox(Duration.ofSeconds(1), Duration.ofSeconds(1), 1, Duration.ofSeconds(1))));
 
     private final Validator validator = Validation.buildDefaultValidatorFactory().getValidator();
 

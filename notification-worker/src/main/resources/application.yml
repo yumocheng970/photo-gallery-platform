@@ -1,0 +1,51 @@
+spring:
+  application:
+    name: notification-worker
+  datasource:
+    url: ${NOTIFICATION_DB_URL:jdbc:postgresql://localhost:5432/notifications}
+    username: ${NOTIFICATION_DB_USER:notifications}
+    password: ${NOTIFICATION_DB_PASSWORD}
+  flyway:
+    enabled: true
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+    consumer:
+      group-id: ${KAFKA_NOTIFICATION_GROUP_ID:notification-album-ready}
+      auto-offset-reset: earliest
+      enable-auto-commit: false
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+    producer:                          # dead-letter records only
+      acks: all
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.apache.kafka.common.serialization.StringSerializer
+      properties:
+        enable.idempotence: true
+        delivery.timeout.ms: 30000
+        request.timeout.ms: 10000
+        max.block.ms: ${KAFKA_MAX_BLOCK_MS:10000}
+    listener:
+      ack-mode: record
+      concurrency: 3
+
+server:
+  port: ${SERVER_PORT:8082}
+  shutdown: graceful
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health
+  endpoint:
+    health:
+      probes:
+        enabled: true
+
+app:
+  retry:
+    max-retries: 4
+    initial-interval: PT1S
+    multiplier: 2.0
+    max-interval: PT10S
+    dlt-send-timeout: PT15S

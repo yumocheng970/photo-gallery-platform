@@ -26,6 +26,7 @@
         <module>common-events</module>
         <module>gallery-service</module>
         <module>image-lambda</module>
+        <module>notification-worker</module>
     </modules>
 
     <properties>

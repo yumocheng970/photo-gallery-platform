@@ -57,7 +57,7 @@ public class PhotoQueryService {
         Photo photo = photos.findById(photoId).orElseThrow(PhotoLifecycleService::photoNotFound);
         Album album = albums.findById(photo.getAlbumId()).orElseThrow(PhotoLifecycleService::photoNotFound);
         if (authorizer.isOwner(album, user)) {
-            return PhotoStatusResponse.of(photo);
+            return PhotoStatusResponse.forOwner(photo);
         }
         boolean clientMayView = authorizer.canView(album, user)
                 && album.getStatus() == AlbumStatus.READY
@@ -72,7 +72,7 @@ public class PhotoQueryService {
         boolean processed = p.getStatus() == PhotoStatus.PROCESSED;
         boolean hasOriginal = p.getStatus() != PhotoStatus.PENDING_UPLOAD;
         return new PhotoView(
-                p.getId(), p.getStatus(), p.getOriginalFilename(), p.getCreatedAt(),
+                p.getId(), p.getStatus(), p.getOriginalFilename(), p.getFailureReason(), p.getCreatedAt(),
                 hasOriginal ? store.presignDownload(p.getOriginalKey()) : null,
                 processed ? store.presignDownload(p.getPreviewKey()) : null,
                 processed ? store.presignDownload(p.getWatermarkedKey()) : null);
@@ -80,7 +80,7 @@ public class PhotoQueryService {
 
     private PhotoView clientView(Photo p) {
         return new PhotoView(
-                p.getId(), null, null, p.getCreatedAt(),
+                p.getId(), null, null, null, p.getCreatedAt(),
                 null,
                 store.presignDownload(p.getPreviewKey()),
                 store.presignDownload(p.getWatermarkedKey()));

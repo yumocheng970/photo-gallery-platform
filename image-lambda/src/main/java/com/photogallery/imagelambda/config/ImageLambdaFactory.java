@@ -6,7 +6,8 @@ import com.photogallery.imagelambda.image.Watermark;
 import com.photogallery.imagelambda.log.StructuredLog;
 import com.photogallery.imagelambda.pipeline.BatchProcessor;
 import com.photogallery.imagelambda.pipeline.PhotoProcessor;
-import com.photogallery.imagelambda.publish.LoggingProcessedEventPublisher;
+import com.photogallery.imagelambda.publish.KafkaProcessedEventPublisher;
+import java.time.Duration;
 import com.photogallery.imagelambda.publish.ProcessedEventPublisher;
 import com.photogallery.imagelambda.storage.ObjectStorage;
 import com.photogallery.imagelambda.storage.S3ObjectStorage;
@@ -27,9 +28,18 @@ public final class ImageLambdaFactory {
     public static BatchProcessor fromEnvironment() {
         LambdaConfig config = LambdaConfig.fromEnv(System.getenv());
         StructuredLog log = StructuredLog.stdout();
-        // Phase 2: logging placeholder only. Phase 3 swaps in the Kafka implementation here, and nowhere else.
-        ProcessedEventPublisher publisher = new LoggingProcessedEventPublisher(log);
+        // The only place the transport is chosen. One producer per execution environment, reused across invocations.
+        ProcessedEventPublisher publisher = KafkaProcessedEventPublisher.create(
+                requiredEnv("KAFKA_BOOTSTRAP_SERVERS"), Duration.ofSeconds(15), log);
         return build(config, new S3ObjectStorage(s3Client(config), config.bucket()), publisher, log, Clock.systemUTC());
+    }
+
+    private static String requiredEnv(String name) {
+        String v = System.getenv(name);
+        if (v == null || v.isBlank()) {
+            throw new IllegalStateException("Missing required env var " + name);
+        }
+        return v.strip();
     }
 
     public static BatchProcessor build(LambdaConfig config, ObjectStorage storage, ProcessedEventPublisher publisher,

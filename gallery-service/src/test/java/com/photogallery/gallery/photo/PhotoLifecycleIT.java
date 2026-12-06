@@ -118,7 +118,7 @@ class PhotoLifecycleIT extends IntegrationTestBase {
 
         mvc.perform(auth(delete("/api/photos/{id}", uploaded), alice))
                 .andExpect(status().isConflict())
-                .andExpect(jsonPath("$.code").value("PHOTO_NOT_PENDING"));
+                .andExpect(jsonPath("$.code").value("PHOTO_NOT_DELETABLE"));
         mvc.perform(auth(delete("/api/photos/{id}", pending), bob)).andExpect(status().isNotFound());
         mvc.perform(auth(delete("/api/photos/{id}", pending), carol)).andExpect(status().isForbidden());
         mvc.perform(auth(delete("/api/photos/{id}", UUID.randomUUID()), alice)).andExpect(status().isNotFound());

@@ -1,5 +1,6 @@
 package com.photogallery.gallery.photo;
 
+import static com.photogallery.gallery.photo.PhotoStatus.FAILED;
 import static com.photogallery.gallery.photo.PhotoStatus.PENDING_UPLOAD;
 import static com.photogallery.gallery.photo.PhotoStatus.PROCESSED;
 import static com.photogallery.gallery.photo.PhotoStatus.UPLOADED;
@@ -26,6 +27,40 @@ class PhotoStatusTest {
         for (PhotoStatus s : PhotoStatus.values()) {
             assertThat(s.canAdvanceTo(s)).as("%s -> %s", s, s).isFalse();
         }
+    }
+
+    @Test
+    void exhaustiveTransitionTable() {
+        for (PhotoStatus from : PhotoStatus.values()) {
+            for (PhotoStatus to : PhotoStatus.values()) {
+                boolean expected = switch (from) {
+                    case PENDING_UPLOAD -> to == UPLOADED || to == PROCESSED || to == FAILED;
+                    case UPLOADED -> to == PROCESSED || to == FAILED;
+                    case PROCESSED, FAILED -> false;
+                };
+                assertThat(from.canAdvanceTo(to)).as("%s -> %s", from, to).isEqualTo(expected);
+            }
+        }
+        assertThat(PROCESSED.isTerminal()).isTrue();
+        assertThat(FAILED.isTerminal()).isTrue();
+        assertThat(UPLOADED.isTerminal()).isFalse();
+    }
+
+    @Test
+    void processedAndFailedAreMutuallyExclusiveTerminals() {
+        Photo p = Photo.newPending(UUID.randomUUID(), "a.jpg", "image/jpeg", 10, Instant.now());
+        assertThat(p.markFailed("DECODE_FAILED", Instant.now())).isTrue();
+        assertThat(p.markProcessed("processed/x/preview.jpg", "processed/x/watermarked.jpg", Instant.now())).isFalse();
+        assertThat(p.markUploaded(Instant.now())).isFalse();
+        assertThat(p.getStatus()).isEqualTo(FAILED);
+        assertThat(p.getFailureReason()).isEqualTo("DECODE_FAILED");
+
+        Photo q = Photo.newPending(UUID.randomUUID(), "b.jpg", "image/jpeg", 10, Instant.now());
+        assertThat(q.markProcessed("processed/y/preview.jpg", "processed/y/watermarked.jpg", Instant.now())).isTrue();
+        assertThat(q.markFailed("DECODE_FAILED", Instant.now())).isFalse();
+        assertThat(q.markUploaded(Instant.now())).isFalse(); // late /complete never regresses
+        assertThat(q.getStatus()).isEqualTo(PROCESSED);
+        assertThat(q.getFailureReason()).isNull();
     }
 
     @Test

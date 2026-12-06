@@ -26,4 +26,12 @@ public final class EventIds {
         String name = NAMESPACE + ":" + eventType + ":" + photoId + ":" + uploadId;
         return UUID.nameUUIDFromBytes(name.getBytes(StandardCharsets.UTF_8));
     }
+
+    /** For album-level events that happen at most once per album (e.g. {@code album.ready}). */
+    public static UUID forAlbum(UUID albumId, String eventType) {
+        Objects.requireNonNull(albumId, "albumId");
+        Objects.requireNonNull(eventType, "eventType");
+        String name = NAMESPACE + ":" + eventType + ":album:" + albumId;
+        return UUID.nameUUIDFromBytes(name.getBytes(StandardCharsets.UTF_8));
+    }
 }

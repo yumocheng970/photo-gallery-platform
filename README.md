@@ -2,7 +2,7 @@
 
 A portfolio backend project. Photographers upload photos to private albums. Clients they invite see the finished gallery, and only as watermarked images.
 
-> **Status: Phases 1 (backend foundation) and 2 (image pipeline, tested locally) are complete.** Kafka events, the gateway and Kubernetes are **not built yet**, so processed photos do not reach `PROCESSED` in the database yet. The target design is described in [`CLAUDE.md`](CLAUDE.md) and [`docs/spec.md`](docs/spec.md). This README only describes what works today.
+> **Status: Phases 1–3 are complete** (backend, image pipeline, Kafka events + outbox + notification worker), verified locally with Docker Compose and Testcontainers. The gateway and Kubernetes are not built yet. Nothing runs on AWS. The target design is described in [`CLAUDE.md`](CLAUDE.md) and [`docs/spec.md`](docs/spec.md). This README only describes what works today.
 
 ## What works today
 
@@ -20,8 +20,10 @@ A portfolio backend project. Photographers upload photos to private albums. Clie
   - Enforces byte, side and pixel limits **before** decoding (a "decompression bomb" is rejected from its header).
   - Applies EXIF orientation, which ImageIO does not.
   - Writes two watermarked JPEGs, `processed/{albumId}/{photoId}/{uploadId}/preview.jpg` (400px) and `watermarked.jpg` (2048px), with original metadata stripped.
-  - Only after **both** writes succeed does it hand a `photo.processed` event (stable `eventId`) to a publisher. In Phase 2 that publisher **only logs**; Kafka comes in Phase 3.
+  - Only after **both** writes succeed does it publish `photo.processed` (stable `eventId`) to Kafka and wait for the broker ack. A permanently rejected upload publishes `photo.rejected`.
   - Runs locally through `scripts/run-image-lambda.sh`, a plain-JVM invocation of the same handler. That is **not** AWS Lambda.
+
+- **Kafka events (Phase 3):** gallery-service consumes `photo.processed` / `photo.rejected` idempotently (album row lock first, `INSERT … ON CONFLICT DO NOTHING` dedupe, offsets committed after the DB commit), marks photos `PROCESSED` / `FAILED`, and decides `READY` in the same transaction that writes an `album.ready` row to a **transactional outbox**. A relay publishes the outbox to Kafka; `notification-worker` (own database) delivers one log notification per album even if the event is redelivered. Bounded retries, dead-letter topics (`<topic>.DLT`) and a replay script handle poison records and outages.
 
 ```mermaid
 flowchart LR
@@ -31,7 +33,11 @@ flowchart LR
     C -->|direct presigned PUT/GET| S
     R[run-image-lambda.sh<br/>fake S3 event, local JVM] -->|invokes| L[image-lambda handler]
     L -->|HeadObject/GetObject originals/<br/>PutObject processed/| S
-    L -.->|photo.processed<br/>logged only in Phase 2| X[(Kafka: Phase 3)]
+    L -->|photo.processed / photo.rejected| K[(Kafka 3.9.2 KRaft)]
+    K -->|consumer, idempotent| G
+    G -->|outbox relay: album.ready| K
+    K --> N[notification-worker]
+    N --> PN[(notifications DB)]
 ```
 
 ## Run it locally
@@ -83,8 +89,10 @@ Run the tests. They need Docker, because the integration tests start real Postgr
 ## Known limitations (honest list)
 
 - **Spring Boot 3.5.x is past open-source support.** 3.5.16 (2026-06-25) is the final OSS 3.x release, and OSS support ended 2026-06-30. The project spec pins Boot 3.x, so it stays on 3.5.16. Moving to Boot 4.x would be a separate, deliberate migration.
-- **Processing results don't reach the database yet.** `image-lambda` writes the processed images, but its event is only logged. Photos stay `UPLOADED` and albums stop at `FINALIZING` until the Phase 3 Kafka consumer exists.
-- **A permanently rejected image** (not JPEG/PNG, corrupt, too large) is only logged as `photo.rejected` with `photoId`, `uploadId` and a reason code. A finalized album containing it **stays `FINALIZING`** until a recovery path (a FAILED state or reconciliation) is implemented.
+- **Single local Kafka broker, replication factor 1.** Fine for a demo; no broker-failure durability is claimed.
+- **Blocking retries per partition.** A database outage longer than the retry budget (~15 s) sends valid events to the DLT; replay them with `scripts/replay-dlt.sh <topic>` after fixing the cause. No DLT alerting yet.
+- **A permanently rejected image** becomes a `FAILED` photo (`failureReason` visible to the owner). In a DRAFT album the owner deletes it and re-uploads; finalize returns `409 PHOTOS_FAILED` until then. If processing fails **after** finalize, the album stays `FINALIZING` (owner sees `failedPhotoCount`) and there is no recovery path yet.
+- Notifications are log lines. The worker commits its dedupe row before logging, so a crash in between loses one notification rather than duplicating it.
 - **The image pipeline has never run on AWS Lambda.** The trigger, retry policy, memory sizing and cold start are only verified in the optional Phase 7-lite. Peak memory (about 280 MB for a 40 MP image) is an **estimate, not a measurement**; it must be measured before the Lambda memory size is set.
 - **CMYK JPEGs are rejected** (`UNSUPPORTED_COLOR_SPACE`). The JDK can decode them, but only with approximate colours. Photographers need to export sRGB.
 - **S3 behaviour has only been checked on LocalStack 4.14.0**, with signature validation on. That covers conditional PUT, signed headers and presigned GET. Real AWS S3 has not been tested yet. LocalStack may not enforce Block Public Access or CORS exactly the way AWS does.

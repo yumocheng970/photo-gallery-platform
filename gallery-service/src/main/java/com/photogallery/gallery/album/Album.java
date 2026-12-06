@@ -74,6 +74,15 @@ public class Album implements Persistable<UUID> {
         this.updatedAt = now;
     }
 
+    /** FINALIZING -> READY. Caller must hold the album row lock and have checked every frozen photo is PROCESSED. */
+    public void markReady(Instant now) {
+        if (status != AlbumStatus.FINALIZING) {
+            throw new IllegalStateException("Album " + id + " cannot become READY from " + status);
+        }
+        this.status = AlbumStatus.READY;
+        this.updatedAt = now;
+    }
+
     public boolean isOwnedBy(UUID userId) {
         return ownerId.equals(userId);
     }

@@ -67,11 +67,12 @@ public class PhotoLifecycleService {
     }
 
     /**
-     * Removes an abandoned upload so it no longer blocks finalize. Only PENDING_UPLOAD photos in a DRAFT album.
+     * Removes an abandoned upload or a permanently rejected (FAILED) photo so it no longer blocks finalize.
+     * Only PENDING_UPLOAD or FAILED photos, and only in a DRAFT album.
      * The presigned PUT may still be used until it expires, so an object can appear after deletion; Phase 3
      * consumers must discard photo.processed events for unknown photos, and orphan cleanup is reconciliation's job.
      */
-    public void deletePending(UUID photoId, CurrentUser user) {
+    public void deletePhoto(UUID photoId, CurrentUser user) {
         Photo photo = photos.findById(photoId).orElseThrow(PhotoLifecycleService::photoNotFound);
         String key = tx.execute(status -> {
             Album album = albums.findByIdForUpdate(photo.getAlbumId()).orElseThrow(PhotoLifecycleService::photoNotFound);
@@ -80,8 +81,9 @@ public class PhotoLifecycleService {
             if (!album.getStatus().isEditable()) {
                 throw new ConflictException("ALBUM_NOT_DRAFT", "Photos can only be deleted from a DRAFT album");
             }
-            if (locked.getStatus() != PhotoStatus.PENDING_UPLOAD) {
-                throw new ConflictException("PHOTO_NOT_PENDING", "Only PENDING_UPLOAD photos can be deleted in this version");
+            if (locked.getStatus() != PhotoStatus.PENDING_UPLOAD && locked.getStatus() != PhotoStatus.FAILED) {
+                throw new ConflictException("PHOTO_NOT_DELETABLE",
+                        "Only PENDING_UPLOAD or FAILED photos can be deleted, and only from a DRAFT album");
             }
             photos.delete(locked);
             return locked.getOriginalKey();

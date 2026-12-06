@@ -58,6 +58,12 @@ public class Photo implements Persistable<UUID> {
     @Column(name = "processed_at")
     private Instant processedAt;
 
+    @Column(name = "failure_reason", length = 64)
+    private String failureReason;
+
+    @Column(name = "failed_at")
+    private Instant failedAt;
+
     @Transient
     private boolean isNew;
 
@@ -80,8 +86,8 @@ public class Photo implements Persistable<UUID> {
     }
 
     /**
-     * Conditional PENDING_UPLOAD -> UPLOADED. Returns false (no-op) if the photo is already UPLOADED or
-     * PROCESSED. Caller must hold the album row lock and have verified the object with HeadObject.
+     * Conditional PENDING_UPLOAD -> UPLOADED. Returns false (no-op) if the photo is already UPLOADED, PROCESSED or
+     * FAILED. Caller must hold the album row lock and have verified the object with HeadObject.
      */
     public boolean markUploaded(Instant now) {
         if (!status.canAdvanceTo(PhotoStatus.UPLOADED)) {
@@ -89,6 +95,35 @@ public class Photo implements Persistable<UUID> {
         }
         this.status = PhotoStatus.UPLOADED;
         this.uploadedAt = now;
+        return true;
+    }
+
+    /**
+     * -> PROCESSED with the processed keys from a validated photo.processed event. Returns false (no-op) if the
+     * transition is not allowed (already PROCESSED or FAILED). Caller must hold the album row lock.
+     */
+    public boolean markProcessed(String previewKey, String watermarkedKey, Instant now) {
+        if (!status.canAdvanceTo(PhotoStatus.PROCESSED)) {
+            return false;
+        }
+        this.status = PhotoStatus.PROCESSED;
+        this.previewKey = previewKey;
+        this.watermarkedKey = watermarkedKey;
+        this.processedAt = now;
+        return true;
+    }
+
+    /**
+     * -> FAILED from a validated photo.rejected event (permanent rejection only). Returns false (no-op) if the
+     * transition is not allowed (already PROCESSED or FAILED). Caller must hold the album row lock.
+     */
+    public boolean markFailed(String reason, Instant now) {
+        if (!status.canAdvanceTo(PhotoStatus.FAILED)) {
+            return false;
+        }
+        this.status = PhotoStatus.FAILED;
+        this.failureReason = reason;
+        this.failedAt = now;
         return true;
     }
 
@@ -154,5 +189,13 @@ public class Photo implements Persistable<UUID> {
 
     public Instant getProcessedAt() {
         return processedAt;
+    }
+
+    public String getFailureReason() {
+        return failureReason;
+    }
+
+    public Instant getFailedAt() {
+        return failedAt;
     }
 }

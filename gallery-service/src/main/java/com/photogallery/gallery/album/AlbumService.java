@@ -5,6 +5,7 @@ import com.photogallery.gallery.access.AlbumAuthorizer;
 import com.photogallery.gallery.auth.CurrentUser;
 import com.photogallery.gallery.error.NotFoundException;
 import com.photogallery.gallery.photo.PhotoRepository;
+import com.photogallery.gallery.photo.PhotoStatus;
 import com.photogallery.gallery.user.Role;
 import com.photogallery.gallery.user.User;
 import com.photogallery.gallery.user.UserRepository;
@@ -44,7 +45,13 @@ public class AlbumService {
     public AlbumResponse get(UUID albumId, CurrentUser user) {
         Album album = albums.findById(albumId).orElseThrow(AlbumAuthorizer::albumNotFound);
         authorizer.requireViewer(album, user);
-        return AlbumResponse.of(album, photos.countByAlbumId(albumId));
+        long count = photos.countByAlbumId(albumId);
+        if (authorizer.isOwner(album, user)) {
+            return AlbumResponse.forOwner(album, count,
+                    photos.countByAlbumIdAndStatus(albumId, PhotoStatus.PROCESSED),
+                    photos.countByAlbumIdAndStatus(albumId, PhotoStatus.FAILED));
+        }
+        return AlbumResponse.of(album, count);
     }
 
     /**

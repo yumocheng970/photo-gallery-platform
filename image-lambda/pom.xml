@@ -56,12 +56,17 @@
             <artifactId>url-connection-client</artifactId>
         </dependency>
 
+        <!-- photo.processed / photo.rejected producer. Version from the Boot BOM (3.9.2), same as the broker. -->
+        <dependency>
+            <groupId>org.apache.kafka</groupId>
+            <artifactId>kafka-clients</artifactId>
+        </dependency>
         <dependency>
             <groupId>net.coobird</groupId>
             <artifactId>thumbnailator</artifactId>
         </dependency>
 
-        <!-- Structured JSON log lines + event JSON for the placeholder publisher. -->
+        <!-- Structured JSON log lines + event JSON. -->
         <dependency>
             <groupId>com.fasterxml.jackson.core</groupId>
             <artifactId>jackson-databind</artifactId>
@@ -96,6 +101,11 @@
         <dependency>
             <groupId>org.testcontainers</groupId>
             <artifactId>localstack</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.testcontainers</groupId>
+            <artifactId>kafka</artifactId>
             <scope>test</scope>
         </dependency>
     </dependencies>
