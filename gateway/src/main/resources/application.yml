@@ -1,0 +1,42 @@
+# Spring Cloud Gateway (reactive). The ONLY public entry point; gallery-service is not exposed directly in kind.
+spring:
+  application:
+    name: gateway
+  cloud:
+    gateway:
+      server:
+        webflux:
+          httpclient:
+            connect-timeout: 2000          # ms; upstream unreachable -> fail fast
+            response-timeout: 30s          # upstream hangs -> 504
+          routes:
+            - id: login
+              uri: ${GALLERY_SERVICE_URL:http://localhost:8081}
+              predicates:
+                - Path=/api/auth/login
+              filters:
+                - name: LoginRateLimit
+            - id: gallery-api
+              uri: ${GALLERY_SERVICE_URL:http://localhost:8081}
+              predicates:
+                - Path=/api/**
+
+server:
+  port: ${SERVER_PORT:8080}
+  shutdown: graceful
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health
+  endpoint:
+    health:
+      probes:
+        enabled: true
+
+app:
+  login-rate-limit:
+    # Per client IP, per gateway instance (in memory; with N replicas the effective limit is up to N x this).
+    capacity: ${LOGIN_RATE_LIMIT_CAPACITY:10}
+    refill-period: ${LOGIN_RATE_LIMIT_REFILL:PT1M}

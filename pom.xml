@@ -27,6 +27,7 @@
         <module>gallery-service</module>
         <module>image-lambda</module>
         <module>notification-worker</module>
+        <module>gateway</module>
     </modules>
 
     <properties>
@@ -41,10 +42,19 @@
         <aws-lambda-java-serialization.version>1.4.1</aws-lambda-java-serialization.version>
         <thumbnailator.version>0.4.21</thumbnailator.version>
         <maven-shade-plugin.version>3.6.2</maven-shade-plugin.version>
+        <!-- Spring Cloud release train for Boot 3.5.x (gateway only; verified on Maven Central 2026-12-06). -->
+        <spring-cloud.version>2025.0.3</spring-cloud.version>
     </properties>
 
     <dependencyManagement>
         <dependencies>
+            <dependency>
+                <groupId>org.springframework.cloud</groupId>
+                <artifactId>spring-cloud-dependencies</artifactId>
+                <version>${spring-cloud.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
             <dependency>
                 <groupId>software.amazon.awssdk</groupId>
                 <artifactId>bom</artifactId>

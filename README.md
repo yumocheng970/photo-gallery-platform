@@ -2,7 +2,7 @@
 
 A portfolio backend project. Photographers upload photos to private albums. Clients they invite see the finished gallery, and only as watermarked images.
 
-> **Status: Phases 1–3 are complete** (backend, image pipeline, Kafka events + outbox + notification worker), verified locally with Docker Compose and Testcontainers. The gateway and Kubernetes are not built yet. Nothing runs on AWS. The target design is described in [`CLAUDE.md`](CLAUDE.md) and [`docs/spec.md`](docs/spec.md). This README only describes what works today.
+> **Status: Phases 1–4 are complete** (backend, image pipeline, Kafka events + outbox + notification worker, Spring Cloud Gateway + scripted end-to-end demo), verified locally with Docker Compose and Testcontainers. Kubernetes is not built yet. Nothing runs on AWS. The target design is described in [`CLAUDE.md`](CLAUDE.md) and [`docs/spec.md`](docs/spec.md). This README only describes what works today.
 
 ## What works today
 
@@ -27,7 +27,8 @@ A portfolio backend project. Photographers upload photos to private albums. Clie
 
 ```mermaid
 flowchart LR
-    C[Photographer / Client<br/>curl for now] -->|REST + JWT| G[gallery-service<br/>Spring Boot 3.5.16]
+    C[Photographer / Client<br/>scripts/demo.sh] -->|REST + JWT| GW[Spring Cloud Gateway]
+    GW -->|/api/**| G[gallery-service<br/>Spring Boot 3.5.16]
     G -->|JPA + Flyway| P[(PostgreSQL 16.16)]
     G -->|presign PUT/GET, HeadObject| S[(S3 API<br/>LocalStack 4.14.0)]
     C -->|direct presigned PUT/GET| S

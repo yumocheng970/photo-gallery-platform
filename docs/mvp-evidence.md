@@ -305,3 +305,39 @@ listener `id` as the group id unless `groupId` is set). Fixed, and `Notification
 - Notification order is "dedupe-commit, then log": a crash between the two loses one notification (never duplicates).
 - Outbox relay is at-least-once (lease expiry or crash after the ack re-sends the same eventId).
 - Reconciliation (S3 objects without events, exhausted Lambda retries) is still deferred.
+
+## Phase 4: gateway and end-to-end demo (2026-12-06) — COMPLETE
+
+### What was built
+- **`gateway`** (Spring Cloud Gateway 4.3.x via the Spring Cloud **2025.0.3** BOM, the Boot 3.5.x train; reactive
+  `spring-cloud-starter-gateway-server-webflux`):
+  - routes `/api/**` to gallery-service (`GALLERY_SERVICE_URL`); anything else is 404 and never reaches upstream;
+  - `X-Request-Id` on every request (a well-formed caller id is kept, otherwise a UUID), forwarded and returned;
+  - connect timeout 2 s, response timeout 30 s (→ 504); connection refused → **503** problem JSON (was the default
+    500 before a filter was added);
+  - coarse login rate limit: in-memory token bucket per TCP peer IP (default 10/min, per instance);
+    `X-Forwarded-For` is not trusted;
+  - its own actuator readiness/liveness, independent of upstream health (no cascading failure).
+  - **No JWT validation in the gateway** on purpose: gallery-service authenticates and authorizes every request,
+    so a misrouted or direct call is still checked. The gateway is not a trust boundary in this design.
+- **`scripts/demo.sh`**: the full journey with 30+ assertions (see the Phase 3 smoke list), exits non-zero on the
+  first failed expectation. `PROCESS_CMD` and `NOTIFY_LOGS_CMD` make it work for host JVMs and for kind.
+
+### Tests
+`./mvnw -B clean verify` (2026-12-06): **134 unit + 80 integration, 0 failures, 0 errors, 0 skipped**, BUILD SUCCESS.
+New: `GatewayIT` (7) against a recording JDK HttpServer upstream: method/path/query/body/`Authorization` pass
+through unchanged; request id generated, kept or replaced; upstream 403/404 pass through; non-`/api` path → 404
+with no upstream call; login limit 3 → 200 ×3 then 429 ×2, `X-Forwarded-For` does not bypass it, other routes
+unaffected; slow upstream → 504; health endpoints. `UpstreamDownIT` (1): refused connection → 503
+`UPSTREAM_UNAVAILABLE`, gateway readiness still 200.
+
+### End-to-end through the gateway (2026-12-06)
+Same compose stack as Phase 3 (`pgp-smoke`), gateway on 8080 → gallery-service on 8081, notification-worker on
+8082: `API=http://localhost:8080 scripts/demo.sh` → **DEMO PASSED** (every step from the Phase 3 list, now through
+the gateway). Manual checks: a 401 response through the gateway carries `X-Request-Id`; with gallery-service stopped
+the gateway returned 500 in 35 ms, which led to the 503 filter above (re-verified by `UpstreamDownIT`).
+
+### Real vs simulated
+- **Real:** gateway routing over HTTP, every service as a separate JVM, Kafka/Postgres/LocalStack in compose.
+- **Local stand-in:** image processing invoked by `run-image-lambda.sh` (plain JVM), not an S3-triggered Lambda.
+- **Limitations:** the rate limit is per gateway instance and in memory; no TLS on the local gateway.
