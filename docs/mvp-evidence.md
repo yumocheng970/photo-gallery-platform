@@ -152,9 +152,9 @@ Total: 126 unit + 48 integration, 0 failures, 0 errors. BUILD SUCCESS
   - If the publish fails, the handler throws; the retry republishes the same `eventId`.
 - **Batches with partial failure** (unit test with fakes, and IT against LocalStack with fault injection around the real S3 storage):
   - Setup: 3 records, with a transient failure injected on record 2's second write.
-  - Attempt 1: records 1 and 3 are fully processed and published. Record 2 has only its preview and **no event**. The handler throws `RetryableBatchFailureException` naming only record 2's key.
-  - Attempt 2 (retry): everything completes, with 6 processed objects in total. Records 1 and 3 are republished with identical `eventId`s.
-- **Permanent rejections** never throw. A mixed batch retries only because of its transient record. Each rejection writes one structured JSON line with `photoId`, `uploadId`, `albumId`, `reason`, `detail`, `key`, `retryable:false` and `albumImpact`.
+  - Attempt 1: records 1 and 3 are fully processed and published. Record 2 has only its preview and **no event**. The handler throws `RetryableBatchFailureException`; its message lists only record 2's key, for diagnosis. That list does **not** limit the retry: an S3 → Lambda asynchronous invocation is retried as a **whole event**, and there is no per-record partial retry (`ReportBatchItemFailures` exists only for SQS/Kinesis/DynamoDB event source mappings).
+  - Attempt 2 (retry of the whole event): all 3 records are processed again. Records 1 and 3 rewrite the same keys and republish identical `eventId`s; record 2 completes. 6 processed objects in total.
+- **Permanent rejections** never throw. A mixed batch is retried as a whole because of its transient record; on that retry the permanently rejected record is evaluated again and rejected again (one more log line). Each rejection writes one structured JSON line with `photoId`, `uploadId`, `albumId`, `reason`, `detail`, `key`, `retryable:false` and `albumImpact`.
 
 ### Manual smoke test (2026-11-26)
 Run against an isolated compose project (`-p pgp-smoke`, Postgres on 55432) with gallery-service under the `demo` profile. Afterwards it was torn down with `down -v`.
@@ -192,6 +192,6 @@ Run against an isolated compose project (`-p pgp-smoke`, Postgres on 55432) with
 ### Known gaps carried forward
 - **To evaluate in Phase 3 (no architecture change without approval):** whether to add a `photo.rejected` event and a visible `FAILED` photo state, so an owner can see and fix a rejected photo instead of the album silently staying FINALIZING.
 - **Rejected photos have no visible state.** A permanently rejected photo produces no event, so a finalized album that contains it **stays FINALIZING** until a recovery path exists: a FAILED state or `photo.rejected` event (Phase 3 or later), or reconciliation (deferred). The owner sees it only in logs today.
-- **Persistent transient failures:** after Lambda's retries are exhausted, a record goes to the on-failure destination (Phase 7-lite). The photo can then have S3 outputs but no event. That gap belongs to reconciliation (deferred).
+- **Persistent transient failures:** after Lambda's retries are exhausted, the **whole invocation event** (every record in it, including records that already succeeded) goes to the on-failure destination (Phase 7-lite). The photo can then have S3 outputs but no event. That gap belongs to reconciliation (deferred).
 - **Memory: ESTIMATE ONLY, NOT MEASURED.** The estimated peak is about 7 bytes per pixel (3-byte JPEG raster plus one 4-byte RGB copy), so **about 280 MB for a 40 MP image**, plus the resized copies and JVM overhead. That figure is arithmetic, not a measurement. Before setting the Lambda's memory in Phase 7-lite, measure real peak heap and RSS for the largest allowed image locally, and the function's `Max Memory Used` in the Lambda REPORT log on AWS.
 - **Output bytes:** keys and event IDs are deterministic. Output bytes were identical within one JVM in tests; that is not claimed across JDK versions.
