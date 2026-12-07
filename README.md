@@ -1,105 +1,160 @@
 # Photo Gallery Delivery Platform
 
-A portfolio backend project. Photographers upload photos to private albums. Clients they invite see the finished gallery, and only as watermarked images.
+A portfolio backend project. Photographers upload photos to private albums. Clients they invite see the finished
+gallery, and only as watermarked images.
 
-> **Status: Phases 1–5 are complete** (backend, image pipeline, Kafka events + outbox + notification worker, Spring Cloud Gateway + scripted end-to-end demo, Docker images + local Kubernetes on kind with a measured rollout test), verified locally. Nothing runs on AWS: the stack is **local Kubernetes / AWS-compatible integration** (LocalStack S3, Lambda handler run locally), not EKS. The target design is described in [`CLAUDE.md`](CLAUDE.md) and [`docs/spec.md`](docs/spec.md); evidence is in [`docs/mvp-evidence.md`](docs/mvp-evidence.md).
+> **Status: MVP complete (Phases 1–5 + CI for Phase 6), verified locally.** Backend, image pipeline, Kafka events
+> with a transactional outbox, notification worker, Spring Cloud Gateway, Docker images, and a local Kubernetes
+> (kind) deployment with a measured rollout test. **Nothing runs on AWS.** This is **local Kubernetes /
+> AWS-compatible integration** (LocalStack S3; the Lambda handler runs as a local JVM / Kubernetes Job), not EKS
+> and not an S3-triggered AWS Lambda. Target design: [`CLAUDE.md`](CLAUDE.md), [`docs/spec.md`](docs/spec.md).
+> Every claim below is backed by a run recorded in [`docs/mvp-evidence.md`](docs/mvp-evidence.md).
 
-## What works today
-
-- Demo login with JWTs. Two roles: `PHOTOGRAPHER` (owns albums) and `CLIENT` (sees only albums they were granted).
-- Albums: create, read, grant a client access, and finalize (`DRAFT → FINALIZING`).
-- Uploads go **straight from the client to S3** through a short-lived presigned PUT. The bytes never pass through Spring Boot.
-  - Each upload attempt gets a fresh key: `originals/{albumId}/{photoId}/{uploadId}/source`.
-  - The PUT is signed with `If-None-Match: *`, so a leaked URL cannot overwrite an uploaded original. This was verified against LocalStack, not yet against real AWS.
-- The optional `/complete` call and `finalize` check the real object with S3 `HeadObject` instead of trusting the client.
-- Per-album authorization on every request. Asking about someone else's album returns `404`, so callers can't learn which album IDs exist.
-- Concurrency: creating an upload, deleting a photo and finalizing all lock the album row first, so a photo can't sneak into or out of an album while it is being frozen. Tests cover this.
-- Consistent error JSON (RFC 7807 `application/problem+json`, plus a machine-readable `code`).
-- **Image pipeline (`image-lambda`, Phase 2):** a Java 21 Lambda handler for S3 `ObjectCreated` events on `originals/`.
-  - Detects the real format from the bytes and accepts only JPEG and PNG. CMYK/YCCK JPEGs are rejected as `UNSUPPORTED_COLOR_SPACE`.
-  - Enforces byte, side and pixel limits **before** decoding (a "decompression bomb" is rejected from its header).
-  - Applies EXIF orientation, which ImageIO does not.
-  - Writes two watermarked JPEGs, `processed/{albumId}/{photoId}/{uploadId}/preview.jpg` (400px) and `watermarked.jpg` (2048px), with original metadata stripped.
-  - Only after **both** writes succeed does it publish `photo.processed` (stable `eventId`) to Kafka and wait for the broker ack. A permanently rejected upload publishes `photo.rejected`.
-  - Runs locally through `scripts/run-image-lambda.sh`, a plain-JVM invocation of the same handler. That is **not** AWS Lambda.
-
-- **Kafka events (Phase 3):** gallery-service consumes `photo.processed` / `photo.rejected` idempotently (album row lock first, `INSERT … ON CONFLICT DO NOTHING` dedupe, offsets committed after the DB commit), marks photos `PROCESSED` / `FAILED`, and decides `READY` in the same transaction that writes an `album.ready` row to a **transactional outbox**. A relay publishes the outbox to Kafka; `notification-worker` (own database) delivers one log notification per album even if the event is redelivered. Bounded retries, dead-letter topics (`<topic>.DLT`) and a replay script handle poison records and outages.
+## Architecture
 
 ```mermaid
 flowchart LR
-    C[Photographer / Client<br/>scripts/demo.sh] -->|REST + JWT| GW[Spring Cloud Gateway]
-    GW -->|/api/**| G[gallery-service<br/>Spring Boot 3.5.16]
-    G -->|JPA + Flyway| P[(PostgreSQL 16.16)]
+    C[Photographer / Client<br/>scripts/demo.sh] -->|REST + JWT| GW[Spring Cloud Gateway x2]
+    GW -->|/api/**| G[gallery-service x2<br/>Spring Boot 3.5.16]
+    G -->|JPA + Flyway, row locks| P[(PostgreSQL 16)]
     G -->|presign PUT/GET, HeadObject| S[(S3 API<br/>LocalStack 4.14.0)]
-    C -->|direct presigned PUT/GET| S
-    R[run-image-lambda.sh<br/>fake S3 event, local JVM] -->|invokes| L[image-lambda handler]
-    L -->|HeadObject/GetObject originals/<br/>PutObject processed/| S
+    C -->|direct presigned PUT / GET| S
+    J[kind-process.sh / run-image-lambda.sh<br/>stands in for the S3 trigger] -->|S3 ObjectCreated event| L[image-lambda handler<br/>resize + watermark]
+    L -->|read originals/, write processed/| S
     L -->|photo.processed / photo.rejected| K[(Kafka 3.9.2 KRaft)]
-    K -->|consumer, idempotent| G
+    K -->|idempotent consumer| G
     G -->|outbox relay: album.ready| K
     K --> N[notification-worker]
     N --> PN[(notifications DB)]
 ```
 
-## Run it locally
+Request flow: the client asks gallery-service (through the gateway) for a presigned URL and uploads **directly to
+S3**; the bytes never pass through Spring. The image handler reads the original, writes a preview and a watermarked
+JPEG under `processed/`, and only then publishes `photo.processed` to Kafka. gallery-service consumes it, updates
+the photo under the album row lock, and when the album is finalized and every photo is processed it marks the album
+`READY` and writes `album.ready` to an outbox table **in the same transaction**. A relay publishes the outbox to
+Kafka, and notification-worker logs one notification per album.
 
-Requirements: JDK 21 and Docker with the compose plugin. Maven comes with the repo (`./mvnw`).
+## What works
+
+- **Auth and authorization:** demo login with JWTs; `PHOTOGRAPHER` owns albums, `CLIENT` sees only albums it was
+  granted. gallery-service checks every request per album, even behind the gateway; other people's albums return
+  `404` so IDs can't be probed. Consistent RFC 7807 error JSON with a machine-readable `code`.
+- **Uploads:** short-lived presigned PUT with a fresh key per attempt
+  (`originals/{albumId}/{photoId}/{uploadId}/source`), signed `If-None-Match: *` and exact `Content-Length`;
+  the server re-checks with `HeadObject` instead of trusting the client.
+- **Image pipeline (`image-lambda`, Java 21):** detects the real format from the bytes (JPEG/PNG only, CMYK
+  rejected), enforces size/pixel limits before decoding, applies EXIF orientation, writes `preview.jpg` (400 px)
+  and `watermarked.jpg` (2048 px) with metadata stripped, then publishes through a `ProcessedEventPublisher`
+  interface (Kafka implementation, `acks=all`, idempotent producer, stable event IDs).
+- **Kafka consumer:** at-least-once and idempotent: album row lock first, `INSERT … ON CONFLICT DO NOTHING` dedupe,
+  offsets committed after the DB commit, states never regress (`PROCESSED`/`FAILED` are terminal). Bounded retries
+  with backoff, dead-letter topics, and `scripts/replay-dlt.sh`.
+- **Transactional outbox** for `album.ready` (lease-based relay with `FOR UPDATE SKIP LOCKED`), and a
+  **notification-worker** with its own database that dedupes redelivered events.
+- **Spring Cloud Gateway:** single entry point, `X-Request-Id`, timeouts (connect 2 s → 503, response 30 s → 504),
+  per-IP login rate limit.
+- **Containers and Kubernetes (kind):** layered non-root images; Deployments with startup/readiness/liveness probes,
+  `maxUnavailable: 0`, PDBs, `preStop` + graceful shutdown; Postgres and Kafka StatefulSets; generated Secrets.
+- **Measured rollout test:** rolling restarts under ~320–440 req/s of load: **0 failed requests with the preStop
+  hook, 3 (gallery-service) and 278 (gateway) without it** (one run each, single-node kind; see the evidence doc).
+- **Tests:** 138 unit + 80 integration tests (Testcontainers: real PostgreSQL, Kafka, LocalStack), including
+  duplicate/out-of-order events, a finalize-vs-consumer race, DLT failure modes, and outbox redelivery.
+
+## Run it
+
+Requirements: JDK 21, Docker, Python 3, and for Kubernetes `kind` + `kubectl`. Maven comes with the repo
+(`./mvnw`). All ports bind to 127.0.0.1.
+
+### Option A: local Kubernetes (kind), the full stack
+
+```bash
+scripts/kind-up.sh --build     # mvn package, build 4 images, create cluster "photo-gallery", deploy (~3 min)
+scripts/kind-demo.sh           # full end-to-end walkthrough; ends with "DEMO PASSED"
+scripts/rollout-test.sh gallery-service                     # measured rolling restart under load
+scripts/rollout-test.sh gateway --without-prestop           # same, without the preStop hook
+scripts/kind-down.sh           # delete the cluster and its data
+```
+
+The gateway is at `http://localhost:8080`, LocalStack at `http://localhost:4566` (both must be free). Secrets are
+generated into `deploy/k8s/kind/.generated/secrets.env` (git-ignored); `DEMO_PASSWORD` there is the demo users'
+password.
+
+### Option B: Docker Compose dependencies + services as host JVMs
 
 ```bash
 cp .env.example .env
-# Edit .env: set JWT_SECRET (openssl rand -base64 32) and DEMO_PASSWORD (min 8 chars).
-# If a Postgres on the host already uses port 5432, set POSTGRES_HOST_PORT=55432 and update DB_URL to match.
-
-docker compose --env-file .env -f deploy/compose.yaml up -d --wait   # Postgres + LocalStack (S3)
-./mvnw -DskipTests install
+# Edit .env: JWT_SECRET (openssl rand -base64 32), DEMO_PASSWORD (min 8 chars), and change the ports if
+# 5432 / 9092 / 4566 are taken (POSTGRES_HOST_PORT + DB_URL + NOTIFICATION_DB_URL, KAFKA_HOST_PORT + KAFKA_BOOTSTRAP_SERVERS).
+docker compose --env-file .env -f deploy/compose.yaml up -d --wait   # Postgres, LocalStack, Kafka + topics
+./mvnw -B -DskipTests package
 set -a; . ./.env; set +a
-java -jar gallery-service/target/gallery-service-0.1.0-SNAPSHOT.jar --spring.profiles.active=demo
+java -jar gallery-service/target/gallery-service-0.1.0-SNAPSHOT.jar --spring.profiles.active=demo &
+java -jar notification-worker/target/notification-worker-0.1.0-SNAPSHOT.jar > /tmp/worker.log &
+java -jar gateway/target/gateway-0.1.0-SNAPSHOT.jar &
+NOTIFY_LOGS_CMD="cat /tmp/worker.log" scripts/demo.sh
 ```
 
-The `demo` profile creates the users `alice` and `bob` (photographers) and `carol` and `dave` (clients), all with `DEMO_PASSWORD`.
+The `demo` profile creates `alice`, `bob` (photographers) and `carol`, `dave` (clients), all with `DEMO_PASSWORD`.
+`scripts/run-image-lambda.sh <originalKey>` processes one upload with the real handler in a plain JVM.
 
-Process an uploaded original locally (the key is `originals/{albumId}/{photoId}/{uploadId}/source`, built from the upload response):
+### Tests
 
 ```bash
-./mvnw -pl image-lambda -am -DskipTests package
-scripts/run-image-lambda.sh originals/<albumId>/<photoId>/<uploadId>/source
-# JSON log lines: photo.processed (with the event it WOULD publish) or photo.rejected (with a reason code)
+./mvnw -B verify    # needs Docker: integration tests start PostgreSQL, Kafka and LocalStack containers (~14 min here)
 ```
 
-Run the tests. They need Docker, because the integration tests start real Postgres and LocalStack containers:
+### CI (GitHub Actions)
 
-```bash
-./mvnw verify
-```
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs `./mvnw -B verify` (the required gate), builds the
+four images tagged with the commit SHA (not pushed anywhere), and renders the Kubernetes manifests. Actions are
+pinned to commit SHAs; the workflow has read-only permissions and no secrets. The same steps were run locally from a
+clean clone; the workflow itself has not run on GitHub yet because the repository has no remote.
 
-## API (Phase 1)
+## API
 
 | Method | Endpoint | Who |
 |---|---|---|
-| POST | `/api/auth/login` | anyone |
+| POST | `/api/auth/login` | anyone (rate-limited per IP at the gateway) |
 | POST | `/api/albums` | photographer |
 | GET | `/api/albums/{albumId}` | owner or granted client |
 | POST | `/api/albums/{albumId}/access` `{clientUsername}` | owner |
 | POST | `/api/albums/{albumId}/photos/uploads` `{filename, contentType, sizeBytes}` | owner, DRAFT album |
-| POST | `/api/photos/{photoId}/complete` | owner (optional) |
-| DELETE | `/api/photos/{photoId}` | owner, PENDING_UPLOAD photo in DRAFT album |
-| POST | `/api/albums/{albumId}/finalize` | owner |
+| POST | `/api/photos/{photoId}/complete` | owner (optional, HeadObject-verified) |
+| DELETE | `/api/photos/{photoId}` | owner; `PENDING_UPLOAD` or `FAILED` photo in a DRAFT album |
+| POST | `/api/albums/{albumId}/finalize` | owner (`409 PHOTOS_FAILED` while a photo is FAILED) |
 | GET | `/api/albums/{albumId}/photos?page=&size=` | owner (everything) / client (processed photos of READY albums only) |
 | GET | `/api/photos/{photoId}/status` | owner / client (READY albums only) |
 
+Album states: `DRAFT → FINALIZING → READY`. Photo states: `PENDING_UPLOAD → UPLOADED → PROCESSED | FAILED`.
+
 ## Known limitations (honest list)
 
-- **Spring Boot 3.5.x is past open-source support.** 3.5.16 (2026-06-25) is the final OSS 3.x release, and OSS support ended 2026-06-30. The project spec pins Boot 3.x, so it stays on 3.5.16. Moving to Boot 4.x would be a separate, deliberate migration.
-- **Single local Kafka broker, replication factor 1.** Fine for a demo; no broker-failure durability is claimed.
-- **Blocking retries per partition.** A database outage longer than the retry budget (~15 s) sends valid events to the DLT; replay them with `scripts/replay-dlt.sh <topic>` after fixing the cause. No DLT alerting yet.
-- **A permanently rejected image** becomes a `FAILED` photo (`failureReason` visible to the owner). In a DRAFT album the owner deletes it and re-uploads; finalize returns `409 PHOTOS_FAILED` until then. If processing fails **after** finalize, the album stays `FINALIZING` (owner sees `failedPhotoCount`) and there is no recovery path yet.
-- Notifications are log lines. The worker commits its dedupe row before logging, so a crash in between loses one notification rather than duplicating it.
-- **The image pipeline has never run on AWS Lambda.** The trigger, retry policy, memory sizing and cold start are only verified in the optional Phase 7-lite. Peak memory (about 280 MB for a 40 MP image) is an **estimate, not a measurement**; it must be measured before the Lambda memory size is set.
-- **CMYK JPEGs are rejected** (`UNSUPPORTED_COLOR_SPACE`). The JDK can decode them, but only with approximate colours. Photographers need to export sRGB.
-- **S3 behaviour has only been checked on LocalStack 4.14.0**, with signature validation on. That covers conditional PUT, signed headers and presigned GET. Real AWS S3 has not been tested yet. LocalStack may not enforce Block Public Access or CORS exactly the way AWS does.
-- 4.14.0 is pinned because it is the last LocalStack release that starts without an auth token.
-- A presigned PUT can't enforce a maximum size the way a POST policy can. The exact declared `Content-Length` is signed instead, and `HeadObject` re-checks the size. gallery-service itself never decodes the bytes: `/complete` and `finalize` accept any object whose size and type match the declaration. `image-lambda` is what rejects non-images.
-- A deleted pending photo's presigned URL keeps working until it expires (10 min). An object uploaded after the delete is orphaned until reconciliation exists, which is deferred.
-- Abandoned `PENDING_UPLOAD` rows don't expire on their own yet. The owner has to delete them before finalizing.
-- No endpoint for revoking a grant yet (the schema supports it). No album archive/delete. No reconciliation job.
-- Logging in with a username that doesn't exist still runs a bcrypt check, so both failure paths take similar time. There is no rate limiting yet; that's planned at the gateway in Phase 4.
+- **Not deployed to AWS.** S3 is LocalStack 4.14.0 (signature validation on); the Lambda handler has never run on
+  AWS Lambda, so the S3 trigger, Lambda retries, memory sizing and cold start are unverified. Lambda → Kafka
+  networking on AWS is an open design item (optional Phase 7-lite).
+- **Single-node kind, demo-grade data tier:** one Postgres, one Kafka broker (replication factor 1), in-memory
+  LocalStack. `replicas: 2` shows rolling updates, not node-failure tolerance. The rollout numbers are one run each
+  on one laptop, not a zero-downtime guarantee.
+- **Spring Boot 3.5.x is past open-source support** (3.5.16 is the final OSS 3.x release); the spec pins Boot 3.x.
+- **Blocking retries per partition.** A DB outage longer than the retry budget (~15 s) dead-letters valid events;
+  replay with `scripts/replay-dlt.sh <topic>` after fixing the cause. No DLT alerting.
+- **Processing failure after finalize** leaves the album `FINALIZING` (owner sees `failedPhotoCount`); no recovery
+  path yet. In a DRAFT album the owner deletes the FAILED photo and re-uploads.
+- **No reconciliation job** (deferred): an object uploaded after its photo was deleted, or an event lost after
+  Lambda retries are exhausted, is not repaired automatically. Abandoned `PENDING_UPLOAD` rows don't expire.
+- Notifications are log lines. The worker commits its dedupe row before logging, so a crash in between loses one
+  notification rather than duplicating it. The outbox relay is at-least-once.
+- The login rate limit is in memory, per gateway instance (2 replicas → up to 2× the limit). No TLS locally.
+- CMYK JPEGs are rejected; no grant revocation endpoint; no album archive/delete; no web client (curl demo only).
+
+## Resume bullet (draft, evidence-based)
+
+> Built a photo-delivery backend in Java 21 / Spring Boot (Spring Cloud Gateway, PostgreSQL, Kafka) where clients
+> upload directly to S3-compatible storage via presigned URLs and an image-processing handler publishes completion
+> events to Kafka; made consumers idempotent (row locks, `ON CONFLICT` dedupe, post-commit offsets, DLT + replay)
+> and used a transactional outbox for album-ready events, verified by 80 Testcontainers integration tests.
+> Containerized 4 services and deployed them to local Kubernetes (kind) with probes, PDBs and graceful shutdown;
+> a measured rolling-restart test went from 278 failed requests to 0 by adding a preStop drain.
+
+Say "S3-compatible (LocalStack)" and "local Kubernetes (kind)" until the AWS demonstration exists.

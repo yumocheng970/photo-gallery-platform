@@ -1,0 +1,58 @@
+# CI: the required gate is `mvn verify` (unit tests + Testcontainers integration tests against real PostgreSQL,
+# Kafka and LocalStack). Then it builds the four container images from the verified jars and renders the
+# Kubernetes manifests. Nothing is pushed or deployed: no registry credentials, no cloud access.
+name: ci
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify-and-build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      # Actions pinned to full commit SHAs (tags can be moved); the comment names the release.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+
+      - name: mvn verify (required gate)
+        run: ./mvnw -B -ntp verify
+
+      - name: Upload test reports
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-reports
+          path: |
+            **/target/surefire-reports/
+            **/target/failsafe-reports/
+          retention-days: 7
+
+      - name: Build container images (not pushed)
+        run: |
+          TAG="${GITHUB_SHA::12}"
+          scripts/build-images.sh "$TAG"
+          docker image ls "photo-gallery/*"
+
+      - name: Render Kubernetes manifests
+        run: |
+          kubectl kustomize deploy/k8s/kind/infra > /dev/null
+          kubectl kustomize deploy/k8s/kind/apps > /dev/null
+          echo "kustomize render OK"

@@ -431,3 +431,26 @@ during the run to leave memory for Testcontainers).
 `kubectl -n photo-gallery rollout undo deployment/<name>` returns to the previous ReplicaSet; or redeploy an older
 image tag with `scripts/kind-up.sh <tag>` (images are tagged by git SHA, never `latest`). Flyway migrations are
 forward-only, so a rollback across a schema change needs a backward-compatible migration (expand/contract).
+
+## Phase 6 (MVP portion): CI (2026-12-06) — PREPARED, NOT YET RUN ON GITHUB
+
+### What was built
+`.github/workflows/ci.yml`, one job on `ubuntu-24.04` (push to main/master, pull requests, manual):
+1. `./mvnw -B -ntp verify`: the required gate (Testcontainers needs Docker, which GitHub-hosted Ubuntu runners have);
+2. on failure, upload surefire/failsafe reports (7 days);
+3. `scripts/build-images.sh <first 12 chars of the commit SHA>`: the four images, **not pushed**;
+4. `kubectl kustomize` render of `deploy/k8s/kind/{infra,apps}` (catches broken manifests).
+
+Hardening: `permissions: contents: read`, `persist-credentials: false`, no secrets, no registry or cloud access,
+third-party actions pinned to commit SHAs (looked up with `git ls-remote` on 2026-12-06: checkout v7.0.1,
+setup-java v6.3.0, upload-artifact v7.0.2), concurrency group cancels superseded runs.
+
+### What was verified, and what was not
+- YAML parses (SnakeYAML).
+- The workflow's commands were run locally **from a clean `git clone` of commit d9332ee** (so nothing untracked or
+  git-ignored could help): `./mvnw -B -ntp verify` → 138 unit + 80 IT, BUILD SUCCESS (1 min 59 s; the earlier
+  13 min 42 s run in the working tree was the same suite, wall time on this WSL2 machine varies a lot);
+  `build-images.sh d9332eedfb25` → 4 images; kustomize render OK.
+- **Not verified:** the workflow on GitHub Actions itself (the repository has no remote). The action input names
+  (`distribution`, `java-version`, `cache`) are the documented ones, but the first real run is the proof.
+- Deferred (outside the MVP): pushing versioned images to a registry, a gated deployment workflow, GitHub OIDC.
