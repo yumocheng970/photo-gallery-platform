@@ -115,7 +115,9 @@ Verified on GitHub Actions ([run 47725159315](https://github.com/yumocheng970/ph
 real PostgreSQL, Kafka and LocalStack containers on the runner); **4 Docker images built** (gallery-service, gateway,
 notification-worker, image-lambda; not pushed); **Kubernetes manifests rendered successfully** with `kubectl kustomize`.
 
-AWS: [`docs/aws-phase7-plan.md`](docs/aws-phase7-plan.md) is a plan only. Interview notes: [`docs/interview-summary.md`](docs/interview-summary.md).
+AWS: **not deployed.** [`docs/aws-phase7-plan.md`](docs/aws-phase7-plan.md) holds the prepared plan, resource list,
+costs and teardown. The `scripts/aws/` scripts run in dry-run mode by default and have never been run against AWS.
+Interview notes: [`docs/interview-summary.md`](docs/interview-summary.md).
 
 ## API
 
@@ -137,8 +139,9 @@ Album states: `DRAFT → FINALIZING → READY`. Photo states: `PENDING_UPLOAD �
 ## Known limitations (honest list)
 
 - **Not deployed to AWS.** S3 is LocalStack 4.14.0 (signature validation on); the Lambda handler has never run on
-  AWS Lambda, so the S3 trigger, Lambda retries, memory sizing and cold start are unverified. Lambda → Kafka
-  networking on AWS is an open design item (optional Phase 7-lite).
+  AWS Lambda, so the S3 trigger, Lambda retries, memory sizing and cold start are unverified. The Lambda → Kafka
+  design (Strimzi NodePort listener with TLS + SCRAM + ACLs) was rehearsed on kind only; IRSA was tested only
+  against a fake STS.
 - **Single-node kind, demo-grade data tier:** one Postgres, one Kafka broker (replication factor 1), in-memory
   LocalStack. `replicas: 2` shows rolling updates, not node-failure tolerance. The rollout numbers are one run each
   on one laptop, not a zero-downtime guarantee.

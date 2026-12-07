@@ -1,0 +1,64 @@
+# One SCRAM-SHA-512 user per client, least-privilege ACLs. Strimzi's User Operator creates a Secret per user (same
+# name) with keys "password" and "sasl.jaas.config"; Deployments reference it, nothing is copied by hand in-cluster.
+# Producers are idempotent: since Kafka 3.0 that needs WRITE on the topic (no cluster-wide IdempotentWrite).
+apiVersion: kafka.strimzi.io/v1
+kind: KafkaUser
+metadata:
+  name: gallery-service
+  labels:
+    strimzi.io/cluster: photo-kafka
+spec:
+  authentication:
+    type: scram-sha-512
+  authorization:
+    type: simple
+    acls:
+      - resource: {type: topic, name: photo.processed, patternType: literal}
+        operations: [Read, Describe]
+      - resource: {type: topic, name: photo.rejected, patternType: literal}
+        operations: [Read, Describe]
+      - resource: {type: group, name: gallery-photo-status, patternType: literal}
+        operations: [Read]
+      - resource: {type: topic, name: album.ready, patternType: literal}        # outbox relay
+        operations: [Write, Describe]
+      - resource: {type: topic, name: photo.processed.DLT, patternType: literal}
+        operations: [Write, Describe]
+      - resource: {type: topic, name: photo.rejected.DLT, patternType: literal}
+        operations: [Write, Describe]
+---
+apiVersion: kafka.strimzi.io/v1
+kind: KafkaUser
+metadata:
+  name: notification-worker
+  labels:
+    strimzi.io/cluster: photo-kafka
+spec:
+  authentication:
+    type: scram-sha-512
+  authorization:
+    type: simple
+    acls:
+      - resource: {type: topic, name: album.ready, patternType: literal}
+        operations: [Read, Describe]
+      - resource: {type: group, name: notification-album-ready, patternType: literal}
+        operations: [Read]
+      - resource: {type: topic, name: album.ready.DLT, patternType: literal}
+        operations: [Write, Describe]
+---
+# image-lambda (AWS Lambda outside the cluster): may only produce the two completion topics.
+apiVersion: kafka.strimzi.io/v1
+kind: KafkaUser
+metadata:
+  name: image-lambda
+  labels:
+    strimzi.io/cluster: photo-kafka
+spec:
+  authentication:
+    type: scram-sha-512
+  authorization:
+    type: simple
+    acls:
+      - resource: {type: topic, name: photo.processed, patternType: literal}
+        operations: [Write, Describe]
+      - resource: {type: topic, name: photo.rejected, patternType: literal}
+        operations: [Write, Describe]

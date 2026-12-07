@@ -1,37 +1,53 @@
 # Phase 7-lite: one-time AWS demonstration — deployment plan (NOT EXECUTED)
 
-Status: **plan only.** No AWS resource has been created. Nothing here may be run without the developer's explicit
-approval of the resource list and cost table below. Prices were checked on 2026-12-06 (sources at the end) and
-must be re-checked on the day.
+Status: **local preparation done; no AWS resource has been created, and no AWS account has been accessed.**
+Everything AWS-facing is scripted under `scripts/aws/` and runs in **dry-run mode by default**, printing commands
+without contacting AWS. Running anything for real needs `CONFIRM_AWS=yes` **and** the developer's explicit approval of
+the resource list and costs below. Prices were checked on 2026-12-06 (sources at the end) and must be re-checked on
+the day of the run.
 
 Goal: real evidence for **presigned upload → S3 ObjectCreated → AWS Lambda (Java 21) → Kafka (Strimzi on EKS) →
-gallery-service → outbox → album.ready → notification-worker**, plus one rollout test on EKS, then same-day
-teardown. Region: `us-east-1`. Every resource tagged `project=photo-gallery`.
+gallery-service → outbox → album.ready → notification-worker**, plus one rollout test on EKS, then teardown the same
+day. Region: `us-east-1`. Every resource is tagged `project=photo-gallery`.
 
 ---
 
-## 1. What has to change from the kind setup (the kind manifests do NOT work unchanged)
+## 0. Local preparation: what was built and verified (free, 2026-12-06)
 
-| Area | kind (today) | EKS (required change) | Work |
-|---|---|---|---|
-| Kafka | Plain `apache/kafka` StatefulSet, PLAINTEXT `kafka:9092`, topic Job | Strimzi operator + `Kafka` / `KafkaNodePool` (1 combined node, RF 1) / `KafkaTopic` / `KafkaUser` CRs. Two listeners: internal plain `9092` for in-cluster apps, `nodeport` TLS + SCRAM-SHA-512 for Lambda | new manifests |
-| Kafka version | 3.9.2 broker = 3.9.2 clients | Current Strimzi (1.2.0) runs Kafka 4.2/4.3 only. kafka-clients 3.9.2 can talk to 4.x brokers (4.0 removed only pre-2.1 protocol versions), but this must be re-tested in the kind rehearsal. Alternatively pin an older Strimzi that still offers 3.9 (check its Kubernetes support range) | test |
-| Kafka client in Lambda | bootstrap only, PLAINTEXT | `security.protocol=SASL_SSL`, `sasl.mechanism=SCRAM-SHA-512`, JAAS config, `ssl.truststore.type=PEM` with the Strimzi cluster CA as an inline PEM string. **Code change** in `KafkaProcessedEventPublisher` + `ImageLambdaFactory` (optional env vars; default stays PLAINTEXT so local tests are unchanged) + a Testcontainers IT against a SASL_SSL broker | code + test |
-| S3 | LocalStack, static dummy keys, path-style, presign host `localhost:4566` | Real S3: `S3_ENDPOINT`/`S3_PRESIGN_ENDPOINT` empty, path-style false, no static keys; gallery-service uses **IRSA** (ServiceAccount → IAM role) through the default credential chain | overlay + IAM |
-| S3 permissions | LocalStack returns 404 for a missing key | Real S3 returns **403** for a missing key unless the caller has `s3:ListBucket`. `S3ObjectStore.head` maps only 404 → "not uploaded", so without ListBucket `/complete` and finalize would return 500. Grant `s3:ListBucket` with an `s3:prefix` condition (`originals/*`) to gallery-service and the Lambda | IAM policy |
-| Image processing trigger | `kind-process.sh` starts a Job | Real S3 event notification (`originals/` prefix) → Lambda (async). `demo.sh` runs with `PROCESS_CMD=:` (no-op) and simply waits for PROCESSED | config only |
-| Storage | kind `standard` (local-path) PVCs | EKS has no working default StorageClass without the EBS CSI driver add-on (+ IAM role + 3 extra pods). **Plan: ephemeral storage** (`emptyDir` for Postgres, Strimzi `type: ephemeral`) for a single-session demo: nothing to orphan, less memory. Honest consequence: a Postgres/Kafka pod reschedule loses demo data | overlay |
-| Images | `kind load` | ECR repositories; kustomize `images:` → `<acct>.dkr.ecr.us-east-1.amazonaws.com/photo-gallery/<svc>:<git-sha>`; nodes pull with the node role's `AmazonEC2ContainerRegistryReadOnly` | overlay |
-| Entry point | NodePort 30080 mapped to 127.0.0.1:8080 | NodePort 30080 on a node **public IP**, security group open to the developer's `/32` only. No load balancer. Plain HTTP (demo users only; documented) | SG rule |
-| LocalStack | Deployment + NodePort | removed | overlay |
-| Scripts | `--context kind-photo-gallery` hard-coded | `KUBE_CONTEXT` env var in `rollout-test.sh`, `kind-demo.sh` equivalent (`eks-demo.sh`) | small change |
-| Pod → node IAM | n/a | `disablePodIMDS: true` (IMDSv2 hop limit 1) so pods cannot borrow the node role; only IRSA | eksctl config |
-| kubectl | v1.37.3 | must be within ±1 minor of the EKS version (e.g. install kubectl 1.35 if the cluster is 1.35) | tool |
-| EKS version | n/a | pick a version in **standard** support on the day (`aws eks describe-cluster-versions`). Extended support costs $0.60/h instead of $0.10/h | config |
+| Item | Where | Verified by |
+|---|---|---|
+| IRSA support: the AWS SDK default chain needs the `sts` module for web-identity tokens; it was **missing** (it would have failed on EKS with "To use web identity tokens, the 'sts' service module must be on the class path") | `gallery-service/pom.xml` | `IrsaCredentialsTest`: a fake STS on a local HTTP server, `DefaultCredentialsProvider` resolves session credentials, and the presigned URL carries `X-Amz-Security-Token`. The test fails when `sts` is removed |
+| Real S3 returns **403, not 404**, for a missing key without `s3:ListBucket`. Before the change, `S3ObjectStore.head` turned that into a generic 500 | `S3ObjectStore`, `ObjectStoreAccessDeniedException` | `S3ObjectStoreHeadTest` (200 / 404 → empty / 403 → explicit error naming `s3:ListBucket` / 503 propagates). Both IAM policies grant `s3:ListBucket` |
+| Presigned URLs signed with IRSA session credentials stop working when the session ends | EKS overlay: `S3_PRESIGN_PUT_TTL=PT5M`, `S3_PRESIGN_GET_TTL=PT5M` | config only |
+| Kafka TLS + SCRAM for the Lambda: optional env vars `KAFKA_SECURITY_PROTOCOL` / `KAFKA_SASL_MECHANISM` / `KAFKA_SASL_USERNAME` / `KAFKA_SASL_PASSWORD` / `KAFKA_SSL_TRUSTSTORE_PEM` (inline PEM). The default stays PLAINTEXT. SASL_PLAINTEXT is refused, hostname verification stays on, and the password is masked in `toString` | `KafkaSecurity`, `KafkaProcessedEventPublisher`, `ImageLambdaFactory` | `KafkaSecurityTest` (5 tests, including building a real `KafkaProducer` with SASL_SSL + PEM) **and** the kind rehearsal below |
+| Strimzi 1.3.1 / Kafka 4.3.2 manifests as a kustomize Component: KRaft node pool (1 node, ephemeral), internal SCRAM listener for the apps, TLS + SCRAM NodePort listener for the Lambda, 6 KafkaTopics, 3 KafkaUsers with per-topic ACLs | `deploy/k8s/strimzi/` | applied on kind; all CRs Ready |
+| **Finding 1: Strimzi's broker certificate has only in-cluster DNS SANs.** A client that dials a node IP fails TLS hostname verification (`SSL handshake failed`, seen in the rehearsal). Fix: the deploy scripts set `bootstrap.alternativeNames` (all node InternalIPs) and `brokers[0].advertisedHost`, and Strimzi adds them as IP SANs | `scripts/kind-strimzi-up.sh`, `scripts/aws/40-k8s.sh` | `openssl s_client` showed `IP Address:<node IP>` on 32100 and 32101 after the patch |
+| **Finding 2: without `auth-exception-retry-interval`, Spring Kafka permanently stops a listener container after an authorization error, while the pod stays Ready.** This happened after a broker restart: ephemeral KRaft metadata (SCRAM users, ACLs) is wiped until the Strimzi operators re-create it | `spring.kafka.listener.auth-exception-retry-interval: 10s` (gallery-service, notification-worker) | `KafkaPipelineIT` / `NotificationWorkerIT` assert it on every container. Kind: broker pod deleted, Ready after 28 s; the gallery-service pods logged 82 and 68 auth exceptions, 0 "stopping container", 0 restarts; the demo passed again 208 s after the delete |
+| Kind Strimzi rehearsal: the apps use SCRAM on the internal listener; the image-lambda Job uses **SASL_SSL to `<node IP>:32100`** with the cluster CA, hostname verification on, and ACLs enforced | `scripts/kind-strimzi-up.sh` / `kind-strimzi-down.sh`, `scripts/kind-process.sh` | `scripts/kind-demo.sh` → DEMO PASSED (several runs, last 2026-12-06 after all changes) |
+| EKS overlay: real S3 (no endpoint, virtual-hosted style), IRSA ServiceAccount, ephemeral Postgres, no LocalStack, Strimzi component, topology spread for gallery-service and gateway | `deploy/k8s/eks/` | rendered by `scripts/aws/40-k8s.sh` (dry run). `kubectl apply --dry-run=server` on the kind API accepted all 23 objects. The Postgres StatefulSet was checked under another name, because kind's existing one has an immutable PVC template |
+| eksctl ClusterConfig (NAT disabled, 2 AZs, OIDC, IRSA role, 2 × t3.medium, 20 GiB gp3, IMDSv1 off, pod IMDS blocked, logging off, tags) | `deploy/aws/cluster.yaml.tpl` | rendered config validated against **eksctl 0.225.0's own JSON schema** (`eksctl utils schema`): 0 errors, and a deliberate typo is rejected. `eksctl --dry-run` was not usable offline: it calls STS first |
+| IAM policies, Lambda trust policy, S3 notification | `deploy/aws/iam/`, `deploy/aws/s3/` | JSON parses after substitution |
+| Deploy, connectivity, trigger, demo, teardown and verify scripts | `scripts/aws/00…99` | `scripts/aws/dry-run-all.sh` runs every step without errors; `bash -n`; shellcheck clean |
+| `rollout-test.sh` takes `KUBE_CONTEXT` / `SECRETS_FILE` / `APPLY_DIR`; `demo.sh` labels step 5 correctly when an S3 event does the processing (`PROCESS_CMD=:`) and no longer uses a racy `grep -q` under pipefail | `scripts/` | kind demo passed; kind rollout test ran with the defaults |
 
-Rehearsal (free, before any AWS spend): deploy the Strimzi CRs, the SASL_SSL listener and the new Lambda client
-configuration on **kind** first, and run the producer IT against it. This catches CR, certificate and client-config
-mistakes at zero cost.
+Not verified locally (it can only be verified on AWS): the real IRSA token exchange, real S3 event delivery, Lambda
+ENIs in a VPC, the S3 gateway endpoint, security group rules, ECR pulls, EKS node capacity, and eksctl's
+CloudFormation run.
+
+---
+
+## 1. What changes from the kind setup
+
+| Area | kind (MVP) | EKS (prepared) |
+|---|---|---|
+| Kafka | Plain `apache/kafka` StatefulSet, PLAINTEXT | Strimzi 1.3.1, Kafka 4.3.2 (KRaft, 1 combined node, RF 1, ephemeral), SCRAM + ACLs. The kafka-clients 3.9.2 apps work against the 4.3.2 broker (rehearsed) |
+| Lambda's Kafka client | PLAINTEXT | SASL_SSL, SCRAM-SHA-512, PEM truststore (Strimzi cluster CA), hostname verification on |
+| S3 | LocalStack, static dummy keys, path-style | Real S3; gallery-service uses IRSA; Lambda uses its execution role; 5-minute presigned URLs |
+| Trigger | `kind-process.sh` Job | S3 `ObjectCreated` notification (`originals/` prefix) → Lambda (async, 2 retries, on-failure SQS) |
+| Storage | local-path PVCs | `emptyDir` for Postgres and Kafka, so no EBS CSI driver and no orphaned volumes. A pod reschedule loses demo data (accepted) |
+| Images | `kind load` | ECR (`IMMUTABLE` tags = git SHA); nodes pull with the managed node role |
+| Entry point | NodePort 30080 → 127.0.0.1:8080 | NodePort 30080 on a node public IP; security group allows the developer's /32 only; plain HTTP (demo users only) |
+| Node → pod IAM | n/a | `disablePodIMDS: true`: pods cannot use the node role; S3 only through IRSA |
 
 ---
 
@@ -39,214 +55,204 @@ mistakes at zero cost.
 
 ```text
 VPC 192.168.0.0/16 (eksctl), 2 AZs, NAT gateway DISABLED
- ├─ public subnets  (route 0.0.0.0/0 → IGW): EKS managed nodes, each with a public IPv4
- │     node SG (EKS cluster SG):
- │        in  tcp 30080        from <developer IP>/32         (gateway NodePort)
- │        in  tcp 32100-32101  from sg-lambda                 (Kafka bootstrap + broker 0 NodePorts)
- │        (no other public ingress; Kafka is NOT reachable from the internet)
- ├─ private subnets (no default route at all): image-lambda ENIs
- │     sg-lambda:  no ingress
- │        out tcp 32100-32101 → node SG
- │        out tcp 443         → prefix list com.amazonaws.us-east-1.s3 (S3 gateway endpoint)
- └─ S3 gateway VPC endpoint (free), associated with the private AND public route tables
+ ├─ public subnets  (0.0.0.0/0 → IGW): EKS managed nodes, each with a public IPv4
+ │     EKS cluster security group (used by the managed nodes), extra ingress:
+ │        tcp 30080        from <developer IP>/32         gateway NodePort
+ │        tcp 32100-32101  from sg photo-gallery-image-lambda   Kafka bootstrap + broker 0 NodePorts
+ │        (Kafka is NOT reachable from the internet)
+ ├─ private subnets (no default route): image-lambda ENIs, sg photo-gallery-image-lambda (no ingress)
+ └─ S3 gateway VPC endpoint (free), on ALL route tables of the VPC
 ```
 
-### Lambda → Kafka (Strimzi `nodeport` listener)
-- Listener: `name: external, port: 9094, type: nodeport, tls: true, authentication: {type: scram-sha-512}`,
-  `configuration.preferredNodePortAddressType: InternalIP`, fixed node ports: bootstrap `32100`, broker 0 `32101`.
-- Flow: the Lambda connects to `bootstrap = <nodeA-InternalIP>:32100,<nodeB-InternalIP>:32100`; kube-proxy forwards
-  the NodePort on any node to the broker pod; the broker's metadata response advertises
-  `<InternalIP of the node running the broker>:32101`, which the Lambda can reach privately inside the VPC.
-- The Lambda uses IP addresses, so it needs no DNS for Kafka. It has no internet access at all (private subnets,
-  no NAT), which is fine: S3 goes through the gateway endpoint, CloudWatch Logs are written by the Lambda service
-  (not through the function's ENI), and the async on-failure destination is invoked by the Lambda service too.
-- **Open risk (test first): TLS hostname verification.** Kafka clients verify the broker certificate against the
-  address they dialled. Whether Strimzi's broker certificate contains the node InternalIPs for a nodeport listener
-  is **not confirmed**. Test: `openssl s_client -connect <nodeIP>:32100 </dev/null | openssl x509 -noout -ext subjectAltName`
-  from a pod. If missing, set `configuration.bootstrap.alternativeNames` and per-broker `advertisedHost` to the node
-  IPs (Strimzi adds these to the certificate SANs, per its docs; verify again with openssl). Do **not** disable
-  hostname verification.
-- If a node is replaced, its IP changes and the Lambda's bootstrap list must be updated (demo-only design).
-- Credentials: Strimzi `KafkaUser` (SCRAM) creates a Secret with the password; it is copied into the Lambda's
-  environment by piping `kubectl get secret … | aws lambda update-function-configuration --environment file://…`
-  without printing it. Lambda env vars are encrypted at rest with the AWS-managed key. Trade-off: anyone with
-  `lambda:GetFunctionConfiguration` can read it. The production alternative is Secrets Manager, which from a
-  private subnet without NAT needs an interface endpoint (~$0.01/h per AZ, ≈ $0.02/h) — optional, not in the base cost.
-- ACLs: the `KafkaUser` may only `Write`/`Describe` `photo.processed` and `photo.rejected` (plus
-  `IdempotentWrite` on the cluster, required by the idempotent producer).
-
-### S3 access without NAT
-- Gateway endpoint for S3 in the private route tables gives the Lambda S3 access; associating it with the public
-  route tables too keeps node → S3 traffic (HeadObject, presigning needs no traffic) on the AWS network.
-- Bucket: Block Public Access on, SSE-S3 default encryption, versioning off, event notification
-  `s3:ObjectCreated:*` with prefix `originals/` → image-lambda. The Lambda writes only `processed/` (no recursion).
-- Optional hardening: bucket policy denying `originals/*` writes from anything except presigned requests is out of
-  scope; IAM least privilege is used instead.
+- **Lambda → Kafka:** the bootstrap is `<node A InternalIP>:32100`. The broker advertises `<node A InternalIP>:32101`
+  (`advertisedHost`), and `externalTrafficPolicy: Cluster` lets any node forward the NodePort to the broker pod.
+  The certificate has every node IP as a SAN. The Lambda dials an IP address, so it needs no DNS for Kafka.
+- **Lambda has no internet access** (private subnets, no NAT). It doesn't need any: S3 goes through the gateway
+  endpoint, while CloudWatch Logs and the on-failure destination are handled by the Lambda service, not the
+  function's ENI. The default egress-all rule stays because there is no route out of the VPC anyway.
+- **Demo-only limitation:** if node A is replaced, its IP changes. The Kafka patch and the Lambda env must then be
+  re-applied (re-run `40-k8s.sh`, then `aws lambda update-function-configuration` with a regenerated env).
+- **SCRAM password in Lambda env:** it is read live from the KafkaUser Secret into a mode-600 file and passed as
+  `--environment file://…`. It is never printed or placed on a command line, and the file is deleted at teardown.
+  Lambda encrypts env vars at rest with an AWS-managed key, but anyone with `lambda:GetFunctionConfiguration` can
+  read them. In production I would use Secrets Manager, which needs an interface endpoint (~$0.02/h for 2 AZs)
+  without NAT. It is not used here.
+- **ACLs:** image-lambda may only `Write`/`Describe` `photo.processed` and `photo.rejected`. The idempotent producer
+  needs no cluster `IdempotentWrite` ACL on Kafka ≥ 2.8 (rehearsed with `enable.idempotence=true`).
 
 ### IAM (least privilege)
-- `image-lambda` role: `AWSLambdaVPCAccessExecutionRole` (ENIs + logs); `s3:GetObject` on `originals/*`,
-  `s3:PutObject` on `processed/*`, `s3:ListBucket` with `s3:prefix` `originals/` and `processed/`;
-  `sqs:SendMessage` to the on-failure queue.
-- gallery-service (IRSA): `s3:PutObject` (presigned upload) + `s3:GetObject` (HeadObject) + `s3:DeleteObject` on
-  `originals/*`; `s3:GetObject` on `processed/*` (presigned GET); `s3:ListBucket` with prefix conditions.
-- No IAM for gateway, notification-worker, Postgres, Kafka.
+- `photo-gallery-image-lambda` (execution role): `AWSLambdaVPCAccessExecutionRole` (ENIs + logs);
+  `s3:GetObject` on `originals/*`; `s3:PutObject` on `processed/*` only; `s3:ListBucket` (so a missing key is a 404);
+  `sqs:SendMessage` to `photo-gallery-image-lambda-failures`.
+- `photo-gallery-gallery-service` (IRSA, created by eksctl, trusted only by `system:serviceaccount:photo-gallery:gallery-service`):
+  `s3:PutObject` / `s3:GetObject` / `s3:DeleteObject` on `originals/*`, `s3:GetObject` on `processed/*`, and `s3:ListBucket`.
+- `ListBucket` has no prefix condition: both roles can already read both prefixes, so listing keys reveals nothing
+  more. Gateway, notification-worker, Postgres and Kafka get no AWS permissions.
 
 ---
 
 ## 3. Capacity check (2 × t3.medium)
 
-Node facts (to be confirmed with `kubectl describe node` after creation): t3.medium = 2 vCPU, 4 GiB. VPC CNI
-max pods = 17 per node (3 ENIs × (6 − 1) + 2). EKS AMI reservations: kube-reserved memory = 255 Mi + 11 Mi × 17 =
-442 Mi, eviction threshold 100 Mi, CPU reserved ≈ 70 m. **Allocatable ≈ 3.3 GiB memory and 1.93 vCPU per node**,
-≈ 6.6 GiB / 3.86 vCPU / 34 pods for two nodes.
+t3.medium = 2 vCPU, 4 GiB; VPC CNI max pods = 17 per node. Allocatable after the EKS AMI reservations is about
+**3.3 GiB and 1.93 vCPU per node**, ≈ 6.6 GiB / 3.86 vCPU / 34 pods for two nodes (confirm with
+`kubectl describe node` after creation).
 
-| Pod (count) | Memory request | CPU request | Measured on kind (working set) |
+| Pod (count) | Memory request (limit) | CPU request | Working set measured on kind, 2026-12-06 |
 |---|---|---|---|
-| gallery-service (2) | 2 × 512 Mi | 2 × 250 m | ~460 MiB each |
-| gateway (2) | 2 × 256 Mi | 2 × 200 m | ~240 MiB each |
-| notification-worker (1) | 256 Mi | 100 m | ~230 MiB |
-| Postgres (1) | 256 Mi | 100 m | ~115 MiB |
-| Kafka broker+controller (1, Strimzi, heap 512 m) | 1 Gi | 250 m | ~360 MiB (plain image) |
-| Strimzi cluster operator (1) | 384 Mi (its default) | 200 m | not measured |
-| Strimzi entity operator (topic + user operator) | 2 × 256 Mi (set explicitly) | 2 × 100 m | not measured |
-| CoreDNS (2) | 2 × 70 Mi | 2 × 100 m | — |
-| aws-node, kube-proxy (DaemonSets, 2 each) | — | 2 × 25 m + 2 × 100 m | — |
-| **Sum** | **≈ 4.0 GiB** | **≈ 2.2 vCPU** | |
+| gallery-service (2) | 2 × 512 Mi (768 Mi) | 2 × 250 m | 422 / 478 MiB |
+| gateway (2) | 2 × 256 Mi (512 Mi) | 2 × 200 m | 294 / 305 MiB (**above** the request, below the limit) |
+| notification-worker (1) | 256 Mi (512 Mi) | 100 m | 272 MiB |
+| Postgres (1) | 256 Mi (512 Mi) | 100 m | 91 MiB |
+| Kafka broker+controller (1, heap 512 m) | 1 Gi (1 Gi) | 250 m | 734 MiB |
+| Strimzi entity operator (topic + user) | 2 × 256 Mi (256 Mi) | 2 × 100 m | 167 + 176 MiB |
+| Strimzi cluster operator (1) | 384 Mi (384 Mi, its default) | 200 m | 243 MiB |
+| CoreDNS (2), aws-node + kube-proxy (DaemonSets ×2) | 2 × 70 Mi + ~ 2 × 50 Mi | ≈ 450 m | — |
+| **Sum** | **≈ 4.0 GiB** | **≈ 2.2 vCPU** | ≈ 3.1 GiB (pods above, excl. system) |
 | + rollout surge (one extra gallery-service) | +512 Mi | +250 m | |
-| **Peak during a rollout** | **≈ 4.5 GiB of ~6.6 (68 %)** | **≈ 2.45 of 3.86 vCPU (63 %)** | **16 of 34 pods** |
+| **Peak during a rollout** | **≈ 4.5 of 6.6 GiB (68 %)** | **≈ 2.45 of 3.86 vCPU (63 %)** | **16 of 34 pods** |
 
-Verdict: **fits with ~30 % memory headroom**, provided no single node gets both gallery-service pods plus Kafka
-(a topology spread constraint on gallery-service/gateway avoids that). Heap: images already use
-`-XX:MaxRAMPercentage=60` of the container limit.
+Verdict: the plan **fits with ~30 % memory headroom on requests**, and the measured working sets (≈ 3.1 GiB +
+≈ 0.45 GiB for a surge pod) are below the requests. Limits sum to ≈ 6.1 GiB including the surge pod, so if every JVM
+grew to its limit at once the nodes would be overcommitted; the requests are sized from measurements to make that
+unlikely, not impossible. The topology spread keeps both gallery-service
+replicas, and both gateway replicas, from landing on one node.
 
-CPU caveat: t3 is burstable. Baseline is 20 % per vCPU (0.4 vCPU per node sustained). Starting 7 JVMs and the rollout
-test exceed that. In the default **unlimited** mode this does not throttle but bills surplus credits at
-$0.05 per vCPU-hour (included in the cost table as a range).
+**CPU is the real risk.** t3 baseline is 20 % per vCPU. In unlimited mode, sustained load is billed as surplus
+credits at $0.05/vCPU-h. On the 4-core laptop, single-node kind with Strimzi was already under pressure. The
+latest kind rollout test (Strimzi mode, 4 threads) had 0 failed requests out of 9,215 and p99 147 ms. But 4
+in-flight requests stalled together for ~60 s, while the Strimzi operator failed a liveness probe and the host was
+using 835 MiB of swap. I attribute this to laptop resource pressure; it is not proven. On EKS, watch for the same
+thing.
 
-### Fallback if the nodes are insufficient (decide on observed symptoms)
-1. Pods `Pending` with `Insufficient memory`, or OOMKilled: `eksctl scale nodegroup --nodes 3 --nodes-max 3`
-   (+$0.0416 + $0.005 IPv4 ≈ **+$0.047/h**).
-2. CPU-bound start-up or surplus charges climbing: add a `t3.large` nodegroup (8 GiB, 35 pods; $0.0832/h each), cordon
-   and drain the t3.medium group, delete it. Or `m6i.large` (non-burstable) — re-check the price first.
-3. Temporary degradation (no extra cost): gateway `replicas: 1` during bring-up; run the rollout test on
-   gallery-service only.
-4. Lambda → Kafka cannot be made to work in the session: the documented bridge
-   Lambda → SQS → small EKS consumer → Kafka via the `ProcessedEventPublisher` seam (**needs separate approval**;
-   record exactly what was used).
+### Fallback (decide on observed symptoms)
+1. `Pending` with `Insufficient memory`, or OOMKilled: `eksctl scale nodegroup --cluster photo-gallery --name ng-t3-medium --nodes 3`
+   (+$0.0416 + $0.005 IPv4 ≈ **+$0.047/h**). The new node's IP is not in the Kafka SANs, but that doesn't matter:
+   the Lambda only dials node A.
+2. CPU-starved start-up: add a `t3.large` nodegroup ($0.0832/h each), drain the t3.medium group, then delete it.
+3. No extra cost: gateway `replicas: 1` during bring-up.
+4. Lambda → Kafka cannot be made to work in the session: use the documented bridge Lambda → SQS → small EKS consumer
+   → Kafka via `ProcessedEventPublisher` (**needs separate approval**).
 
 ---
 
-## 4. Cost estimate (us-east-1, on-demand, checked 2026-12-06)
+## 4. Resource list (what `CONFIRM_AWS=yes` would create)
+
+| # | Resource | Name / detail | Script |
+|---|---|---|---|
+| 1 | ECR repositories ×3 | `photo-gallery/{gallery-service,gateway,notification-worker}`, immutable tags | 10-base |
+| 2 | S3 bucket | `photo-gallery-demo-<account>-us-east-1`, Block Public Access, SSE-S3, owner-enforced, 2-day expiry lifecycle (safety net) | 10-base |
+| 3 | EKS cluster (standard support) + OIDC provider | `photo-gallery`, API endpoint public **only to MY_IP_CIDR** + private | 20-cluster |
+| 4 | VPC, 2 public + 2 private subnets, IGW, route tables | eksctl CloudFormation, **no NAT gateway** | 20-cluster |
+| 5 | Managed node group | `ng-t3-medium`: 2 × t3.medium, 20 GiB gp3 each, public IPv4 each | 20-cluster |
+| 6 | IAM roles from eksctl | cluster role, node role, IRSA role `photo-gallery-gallery-service` | 20-cluster |
+| 7 | S3 gateway VPC endpoint | all route tables | 30-network |
+| 8 | Security group + 2 ingress rules | `photo-gallery-image-lambda`; rules on the cluster SG (32100-32101 from the Lambda SG, 30080 from MY_IP) | 30-network |
+| 9 | In-cluster only | Strimzi operator, Kafka, Postgres, 3 services (**no LoadBalancer Services, no PVCs**) | 40-k8s |
+| 10 | IAM role | `photo-gallery-image-lambda` (+ inline policy, + AWS managed VPC access policy) | 50-lambda |
+| 11 | SQS queue | `photo-gallery-image-lambda-failures` (async on-failure destination) | 50-lambda |
+| 12 | CloudWatch log group | `/aws/lambda/photo-gallery-image-lambda`, **1-day retention** | 50-lambda |
+| 13 | Lambda function | `photo-gallery-image-lambda`, java21, x86_64, 1536 MB, 60 s, VPC private subnets | 50-lambda |
+| 14 | Lambda permission + bucket notification | S3 → Lambda, `originals/` prefix only | 70-trigger |
+
+Not created: NAT gateway, any load balancer, EBS volumes besides node root disks, RDS, MSK, Secrets Manager,
+interface endpoints, Elastic IPs, Container Insights, control-plane logs.
+
+---
+
+## 5. Cost estimate (us-east-1, on-demand, rates checked 2026-12-06)
 
 | Item | Quantity | Rate | $/hour |
 |---|---|---|---|
-| EKS control plane (standard support) | 1 cluster | $0.10/h | 0.100 |
+| EKS control plane (standard support) | 1 | $0.10/h | 0.100 |
 | EC2 t3.medium | 2 | $0.0416/h | 0.083 |
 | Public IPv4 (node addresses) | 2 | $0.005/h | 0.010 |
-| EBS gp3 node root volumes | 2 × 20 GiB (set `volumeSize: 20`; do not keep a larger default) | $0.08/GB-month | 0.004 |
+| EBS gp3 node root volumes | 2 × 20 GiB | $0.08/GB-month | 0.004 |
 | T3 unlimited surplus CPU credits | 0 – 3.2 surplus vCPU | $0.05/vCPU-h | 0.00 – 0.16 |
-| NAT gateway | **none** (disabled) — would be $0.045/h + $0.045/GB | — | 0 |
-| Load balancers | **none** (NodePort only) | — | 0 |
-| S3 gateway endpoint | 1 | free | 0 |
+| NAT gateway / load balancers | none | — | 0 |
+| S3 gateway endpoint, security groups, IAM, CloudFormation | — | free | 0 |
 | **Hourly running cost** | | | **≈ $0.20 – $0.36** |
 
-Usage-based, whole session (expected well under $0.25 in total):
-- Lambda: ~100 invocations × ~5 s × 1 GB ≈ 500 GB-s ≈ $0.01 (likely inside the free tier).
-- S3: a few MB stored, a few hundred requests: < $0.01.
-- ECR: ~1.5 GB of images, deleted the same day: storage prorated ≈ $0.01; same-region pulls are free.
-- CloudWatch Logs: Lambda logs ≪ 1 GB at $0.50/GB ingestion (5 GB/month free tier). EKS control-plane logging and
-  Container Insights stay **off**.
-- SQS on-failure queue: free tier.
-- Data transfer: cross-AZ node ↔ node traffic at $0.01/GB each way (the rollout test moves tens of MB);
-  internet egress (presigned GETs, kubectl) ≪ 1 GB, inside the 100 GB/month free tier; inbound and image pushes free.
-- CloudFormation (eksctl stacks), IAM, KMS AWS-managed keys: free.
+Usage-based, whole session (expected < $0.25 in total):
+- Lambda: ~100 invocations × ~5 s × 1.5 GB ≈ 750 GB-s ≈ $0.013 (likely inside the free tier). Hyperplane ENIs are free.
+- S3: a few MB and a few hundred requests: < $0.01. Gateway-endpoint traffic is free.
+- ECR: ~1.2 GB of images for a few hours: < $0.01; same-region pulls are free.
+- CloudWatch Logs: Lambda logs ≪ 1 GB ($0.50/GB, 5 GB/month free).
+- SQS: free tier. Cross-AZ node traffic: $0.01/GB each way, tens of MB.
+- Internet egress (presigned GETs, kubectl, image pulls of Strimzi/Postgres are inbound = free): ≪ 1 GB, free tier.
 
-**Session estimate:** cluster creation (~20 min) + work (~4 h) + teardown (~30 min, including waiting for Lambda
-ENIs) ≈ 5 h → **≈ $1.00 – $1.80**, plus < $0.25 usage. A forgotten cluster costs ≈ $4.80–8.60 per day, which is
-why the budget alarm and the teardown verification below are mandatory.
+**Session estimate:** ~20 min cluster creation + ~3–4 h of work + ~30–45 min teardown (waiting for Lambda ENIs)
+≈ 5 h → **≈ $1.00 – $1.80**, plus < $0.25 usage. **A forgotten cluster costs ≈ $4.80 – $8.60 per day.** That is why
+the budget alarm, the teardown script and the verify script are mandatory.
 
 ---
 
-## 5. Budget alerts (developer, AWS console, before anything else)
-1. Billing and Cost Management → Budgets → Create budget → *Cost budget*, monthly, **$5**.
-2. Alerts: actual cost > 50 % ($2.50), actual > 100 %, forecasted > 100 %, all to the developer's email.
-3. Optional: a *zero-spend* budget template as a second tripwire.
-4. Note: budget data refreshes a few times a day, so it is a safety net, not a real-time stop. Teardown
-   discipline is the primary control.
+## 6. Execution plan (each step a separate, approved command)
 
----
+**Gate 1 — developer, before anything else (no Claude involvement needed):**
+1. AWS console: create a **$5 monthly cost budget** with alerts at 50 % actual, 100 % actual and 100 % forecast to
+   your email (optionally a zero-spend budget as a second tripwire). Budgets refresh a few times a day: a safety
+   net, not a real-time stop.
+2. Install AWS CLI v2, eksctl ≥ 0.225 and a kubectl within ±1 minor of `K8S_VERSION`.
+3. Configure credentials locally (`aws configure sso` or a dedicated IAM user profile). **Never paste them into chat.**
+4. `cp deploy/aws/config.env.example deploy/aws/config.env`; set `MY_IP_CIDR` (`curl -s https://checkip.amazonaws.com`)
+   and a `K8S_VERSION` in standard support.
+5. Build the release artifacts: `./mvnw -B clean verify && scripts/build-images.sh <tag>` from a **clean, committed**
+   tree, so the tag is a git SHA.
 
-## 6. Execution plan with gates
+**Gate 2 — read-only check (accesses the account read-only, creates nothing):**
+`CONFIRM_AWS=yes scripts/aws/00-preflight.sh` checks identity, the EKS version support status, that the budget
+exists and that nothing tagged `project=photo-gallery` is left over.
 
-**Gate 0 — local, no cost (needs approval to start the code work):**
-1. Lambda SASL_SSL/SCRAM/PEM-truststore configuration + IT (Testcontainers broker with SASL_SSL).
-2. `deploy/k8s/eks/` overlay: ECR images, app-config for real S3, IRSA ServiceAccount, ephemeral storage, Strimzi
-   CRs (Kafka, KafkaNodePool, KafkaTopic ×6, KafkaUser), no LocalStack, topology spread.
-3. Rehearse Strimzi + the nodeport TLS/SCRAM listener on kind; produce with the Lambda's client config.
-4. `deploy/aws/`: eksctl `ClusterConfig` (NAT disabled, 2 AZs, managed nodegroup 2 × t3.medium, `volumeSize: 20`,
-   `disablePodIMDS`, `withOIDC`, tags), IAM policy JSON, a teardown-verify script.
-5. `./mvnw -B verify` and kustomize render pass.
-
-**Gate 1 — developer:** budget alarm created; AWS CLI v2, eksctl and a matching kubectl installed; credentials
-configured locally (`aws configure sso` or a dedicated IAM user) — **never pasted into chat**; explicit approval
-of this resource list and cost.
-
-**Gate 2 — create (≈ 25 min):** ECR repos + push images; S3 bucket (BPA, encryption); `eksctl create cluster`;
-S3 gateway endpoint on all route tables; security group rules; Strimzi + apps deployed; all pods Ready.
-
-**Gate 3 — connectivity before the full demo:** deploy the Lambda (VPC config, env, on-failure SQS), invoke it
-with a test event for an object that exists → check `photo.processed` arrives (consumer log / topic offsets).
-Only then add the S3 event notification.
-
-**Gate 4 — evidence:** `scripts/demo.sh` with `API=http://<node-public-ip>:30080 PROCESS_CMD=:`, rollout test
-once on EKS, `kubectl top`/describe for real memory, Lambda duration and max memory from its REPORT log lines.
-Record in `docs/aws-evidence.md`.
-
-**Gate 5 — teardown the same day**, then verification (section 7), then the bill the next day.
-
----
-
-## 7. Teardown (order matters) and verification
-
-1. Remove the S3 event notification (`aws s3api put-bucket-notification-configuration --notification-configuration '{}'`).
-2. Delete the Lambda function, its log group, the SQS queue.
-3. **Wait for the Lambda's hyperplane ENIs to disappear** (`aws ec2 describe-network-interfaces --filters
-   Name=group-id,Values=<sg-lambda>`). This can take tens of minutes; a lingering ENI blocks deletion of the
-   security group, subnets and VPC.
-4. Remove the node-SG ingress rule that references `sg-lambda`, then delete `sg-lambda`.
-5. `kubectl delete` the Strimzi Kafka resources and confirm no `Service` of type `LoadBalancer` exists.
-6. Delete the S3 gateway endpoint.
-7. `eksctl delete cluster --name photo-gallery --wait` (CloudFormation removes nodes, VPC, subnets, IGW, roles).
-8. Empty and delete the S3 bucket; delete the ECR repositories (`--force`).
-9. Delete the Lambda execution role, the IRSA role/policy (if not removed by eksctl).
-
-Verification (all must be empty; run in us-east-1 and, for the tag search, every region used):
+**Gate 3 — create (the first billable step; needs your explicit approval):**
 ```bash
-aws resourcegroupstaggingapi get-resources --tag-filters Key=project,Values=photo-gallery
-aws eks list-clusters
-aws ec2 describe-instances --filters Name=tag:project,Values=photo-gallery Name=instance-state-name,Values=pending,running,stopping,stopped
-aws ec2 describe-volumes --filters Name=status,Values=available,in-use --query 'Volumes[?Tags[?Key==`project`]]'
-aws ec2 describe-addresses
-aws ec2 describe-nat-gateways --filter Name=state,Values=available,pending
-aws elbv2 describe-load-balancers; aws elb describe-load-balancers
-aws ec2 describe-network-interfaces --filters Name=tag:project,Values=photo-gallery
-aws ec2 describe-vpc-endpoints --filters Name=tag:project,Values=photo-gallery
-aws ec2 describe-vpcs --filters Name=tag:project,Values=photo-gallery
-aws cloudformation list-stacks --stack-status-filter CREATE_COMPLETE UPDATE_COMPLETE DELETE_FAILED
-aws lambda list-functions --query 'Functions[?starts_with(FunctionName,`photo-gallery`)]'
-aws logs describe-log-groups --log-group-name-prefix /aws/lambda/photo-gallery
-aws s3 ls | grep photo-gallery; aws ecr describe-repositories
-aws iam list-roles --query 'Roles[?contains(RoleName,`photo-gallery`)].RoleName'
+CONFIRM_AWS=yes scripts/aws/10-base.sh         # ECR + push, S3 bucket                 (~3 min)
+CONFIRM_AWS=yes scripts/aws/20-cluster.sh      # EKS + nodes + OIDC + IRSA role         (~20 min)  <- hourly cost starts
+CONFIRM_AWS=yes scripts/aws/30-network.sh      # S3 gateway endpoint, Lambda SG, 2 rules (~1 min)
+CONFIRM_AWS=yes scripts/aws/40-k8s.sh          # Strimzi, Kafka, Postgres, apps          (~10 min)
+CONFIRM_AWS=yes scripts/aws/50-lambda.sh       # role, SQS, log group, function          (~2 min)
 ```
-Next day: Billing → Bills, confirm charges stopped; record the amount in `docs/aws-evidence.md`.
+
+**Gate 4 — connectivity before wiring the trigger:** `CONFIRM_AWS=yes scripts/aws/60-connectivity.sh` invokes the
+Lambda with a missing key. It passes if the Lambda publishes `photo.rejected(OBJECT_MISSING)` over SASL_SSL and
+gallery-service logs "photo event discarded". That proves S3 via the endpoint, the 404 (not 403), TLS, SCRAM and
+ACLs, with no database change. Only then: `CONFIRM_AWS=yes scripts/aws/70-trigger.sh`.
+
+**Gate 5 — evidence:** `CONFIRM_AWS=yes scripts/aws/80-demo.sh` (demo.sh through the node public IP with the real S3
+trigger, then one rollout test). Also capture `kubectl describe nodes`, the Lambda REPORT lines (duration, max
+memory, init duration), and record everything in `docs/aws-evidence.md`.
+
+**Gate 6 — teardown the same day:** `CONFIRM_AWS=yes scripts/aws/90-teardown.sh`, then
+`CONFIRM_AWS=yes scripts/aws/99-verify-teardown.sh`, then Billing the next day.
+
+`scripts/aws/dry-run-all.sh` prints every command of gates 2–6 without contacting AWS.
+
+---
+
+## 7. Teardown checklist (implemented in `90-teardown.sh`, verified by `99-verify-teardown.sh`)
+
+Order matters; each step tolerates already-deleted resources and re-discovers IDs by name or tag.
+1. [ ] Bucket notification removed (no new invocations), then the Lambda function, its log group and the SQS queue.
+2. [ ] Strimzi CRs deleted; `LoadBalancer` Services listed and deleted (none expected); namespace deleted.
+3. [ ] Ingress rule referencing the Lambda SG revoked; **wait until the Lambda's hyperplane ENIs are gone** (up to
+       ~30 min, polled); Lambda SG deleted. A lingering ENI blocks the SG, subnet and VPC deletion.
+4. [ ] S3 gateway endpoint deleted. It isn't part of eksctl's stacks, so it would block VPC deletion.
+5. [ ] `eksctl delete cluster --wait`: node group, cluster, OIDC provider, IRSA role, VPC/subnets/IGW (CloudFormation).
+6. [ ] S3 bucket emptied and deleted.
+7. [ ] ECR repositories deleted with their images (`--force`).
+8. [ ] Lambda execution role: managed policy detached, inline policy deleted, role deleted.
+9. [ ] Local files holding secrets deleted (`deploy/aws/.generated/lambda-env.json`, `secrets.env`).
+10. [ ] `99-verify-teardown.sh` prints nothing for: EKS clusters, eksctl stacks, instances, load balancers, target
+        groups, unattached volumes, Elastic IPs, NAT gateways, eksctl VPCs, tagged endpoints, Lambda ENIs, function,
+        log groups, queues, bucket (404), ECR repos, `photo-gallery*` roles, OIDC providers, tag search.
+11. [ ] Next day: Billing → Bills; record the amount in `docs/aws-evidence.md`.
 
 ---
 
 ## 8. What the evidence will and will not prove
-- Will prove: a real S3-triggered Java Lambda in a VPC producing to a private Kafka listener on EKS with TLS+SCRAM;
-  real presigned S3 URLs incl. `If-None-Match: *`; IRSA; one rollout on EKS.
-- Will not prove: production readiness — single Kafka broker without replication, ephemeral Postgres, no TLS on the
-  gateway, no autoscaling, one run.
+- Will prove: a real S3-triggered Java Lambda in a VPC producing to a private Kafka listener on EKS with TLS +
+  SCRAM + ACLs; real presigned S3 URLs incl. `If-None-Match: *`; IRSA; one rollout on EKS.
+- Will not prove: production readiness. It is a single Kafka broker without replication or persistence, ephemeral
+  Postgres, no TLS on the gateway, no autoscaling, a Lambda bootstrap pinned to one node IP, and one run.
 
 ## Sources (checked 2026-12-06)
 - EKS pricing (standard $0.10/h, extended $0.60/h): https://aws.amazon.com/eks/pricing/
@@ -254,9 +260,9 @@ Next day: Billing → Bills, confirm charges stopped; record the amount in `docs
 - T3 unlimited mode: https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/burstable-performance-instances-unlimited-mode-concepts.html
 - Public IPv4 $0.005/h: https://aws.amazon.com/blogs/aws/new-aws-public-ipv4-address-charge-public-ip-insights/
 - EBS gp3 $0.08/GB-month: https://aws.amazon.com/ebs/pricing/
-- CloudWatch pricing (5 GB free; $0.50/GB Standard ingestion per secondary source): https://aws.amazon.com/cloudwatch/pricing/
+- CloudWatch pricing (5 GB free; $0.50/GB ingestion): https://aws.amazon.com/cloudwatch/pricing/
 - Data transfer (100 GB/month free to internet): https://aws.amazon.com/about-aws/global-infrastructure/global-network/faqs
 - eksctl VPC/NAT (default `Single`, set `Disable`): https://docs.aws.amazon.com/eks/latest/eksctl/vpc-configuration.html
-- Strimzi releases (1.2.0, Kafka 4.2–4.3; v1 CRDs only since 1.0): https://github.com/strimzi/strimzi-kafka-operator/releases
+- Strimzi 1.3.1 release (Kafka 4.3.x, v1 CRDs): https://github.com/strimzi/strimzi-kafka-operator/releases
 - Strimzi listener configuration (`preferredNodePortAddressType`, `alternativeNames`, `advertisedHost`):
   https://docs.redhat.com/en/documentation/red_hat_streams_for_apache_kafka/3.0/html/streams_for_apache_kafka_api_reference/type-generickafkalistenerconfiguration-reference

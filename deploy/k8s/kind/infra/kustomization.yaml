@@ -7,6 +7,5 @@ kind: Kustomization
 namespace: photo-gallery
 resources:
   - namespace.yaml
-  - postgres.yaml
+  - ../data
   - kafka.yaml
-  - localstack.yaml

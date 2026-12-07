@@ -1,0 +1,67 @@
+# Application topics + dead-letter topics (3 partitions, RF 1), managed by Strimzi's Topic Operator.
+# Same names and partition counts as deploy/kafka/create-topics.sh (a DLT keeps its source partition number).
+apiVersion: kafka.strimzi.io/v1
+kind: KafkaTopic
+metadata:
+  name: photo.processed
+  labels:
+    strimzi.io/cluster: photo-kafka
+spec:
+  topicName: photo.processed
+  partitions: 3
+  replicas: 1
+---
+apiVersion: kafka.strimzi.io/v1
+kind: KafkaTopic
+metadata:
+  name: photo.processed.dlt
+  labels:
+    strimzi.io/cluster: photo-kafka
+spec:
+  topicName: photo.processed.DLT
+  partitions: 3
+  replicas: 1
+---
+apiVersion: kafka.strimzi.io/v1
+kind: KafkaTopic
+metadata:
+  name: photo.rejected
+  labels:
+    strimzi.io/cluster: photo-kafka
+spec:
+  topicName: photo.rejected
+  partitions: 3
+  replicas: 1
+---
+apiVersion: kafka.strimzi.io/v1
+kind: KafkaTopic
+metadata:
+  name: photo.rejected.dlt
+  labels:
+    strimzi.io/cluster: photo-kafka
+spec:
+  topicName: photo.rejected.DLT
+  partitions: 3
+  replicas: 1
+---
+apiVersion: kafka.strimzi.io/v1
+kind: KafkaTopic
+metadata:
+  name: album.ready
+  labels:
+    strimzi.io/cluster: photo-kafka
+spec:
+  topicName: album.ready
+  partitions: 3
+  replicas: 1
+---
+apiVersion: kafka.strimzi.io/v1
+kind: KafkaTopic
+metadata:
+  name: album.ready.dlt
+  labels:
+    strimzi.io/cluster: photo-kafka
+spec:
+  topicName: album.ready.DLT
+  partitions: 3
+  replicas: 1

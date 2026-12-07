@@ -1,0 +1,34 @@
+# Kustomize Component: replaces the plain Kafka StatefulSet with Strimzi-managed Kafka and switches the apps to
+# SCRAM-SHA-512 on the internal listener. Used by deploy/k8s/kind-strimzi (rehearsal) and deploy/k8s/eks.
+# Needs the Strimzi Cluster Operator (scripts/strimzi-install.sh) watching the target namespace.
+# The overlay must set KAFKA_BOOTSTRAP_SERVERS=photo-kafka-kafka-bootstrap:9092 in app-config.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - kafka.yaml
+  - topics.yaml
+  - users.yaml
+patches:
+  # Spring Boot maps SPRING_KAFKA_* env vars onto spring.kafka.* (consumer, producer and DLT publisher alike).
+  - target: {kind: Deployment, name: gallery-service}
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: {name: SPRING_KAFKA_SECURITY_PROTOCOL, value: SASL_PLAINTEXT}
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: {name: SPRING_KAFKA_PROPERTIES_SASL_MECHANISM, value: SCRAM-SHA-512}
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: {name: SPRING_KAFKA_PROPERTIES_SASL_JAAS_CONFIG, valueFrom: {secretKeyRef: {name: gallery-service, key: sasl.jaas.config}}}
+  - target: {kind: Deployment, name: notification-worker}
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: {name: SPRING_KAFKA_SECURITY_PROTOCOL, value: SASL_PLAINTEXT}
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: {name: SPRING_KAFKA_PROPERTIES_SASL_MECHANISM, value: SCRAM-SHA-512}
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: {name: SPRING_KAFKA_PROPERTIES_SASL_JAAS_CONFIG, valueFrom: {secretKeyRef: {name: notification-worker, key: sasl.jaas.config}}}

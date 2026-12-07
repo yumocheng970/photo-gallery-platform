@@ -4,7 +4,7 @@ Three categories are kept strictly apart:
 - **Implemented + tested**: code exists, covered by `./mvnw verify` (138 unit + 80 integration tests,
   Testcontainers with real PostgreSQL 16, Kafka 3.9.2, LocalStack 4.14.0).
 - **Validated locally only**: ran end to end on Docker Compose or local Kubernetes (kind), measured on a laptop.
-- **Not verified**: anything on AWS (S3, Lambda, EKS). Plan only:
+- **Not verified**: anything on AWS (S3, Lambda, EKS). Prepared, never run against AWS (dry-run scripts):
   `docs/aws-phase7-plan.md`.
 
 ## 30-second pitch
@@ -103,6 +103,12 @@ requests and tune the sleep to the endpoint propagation time."
   photos. Serializing per album is simple and correct, and contention is per album only.
 - **What if the DLT is down?** The offset is not committed; the record is retried after the backoff, and nothing is
   lost.
-- **How does Lambda reach Kafka on EKS?** Planned, not done: a private Strimzi NodePort listener with TLS + SCRAM,
-  advertising node InternalIPs, with security groups that allow only the Lambda's SG; S3 through a gateway
-  endpoint, so no NAT.
+- **How does Lambda reach Kafka on EKS?** Prepared and rehearsed on kind, not run on AWS: a Strimzi NodePort
+  listener with TLS + SCRAM + per-topic ACLs, advertising a node InternalIP, with security groups that allow only
+  the Lambda's SG; S3 through a gateway endpoint, so no NAT. The rehearsal found that Strimzi's certificate had no
+  IP SANs, so hostname verification failed; I added the node IPs via `alternativeNames`/`advertisedHost` instead of
+  turning verification off.
+- **What did preparing for AWS find?** Three problems the local setup (LocalStack, unauthenticated Kafka) hid: (1) IRSA needs the SDK's `sts` module,
+  otherwise the default credential chain cannot use the web identity token; (2) real S3 answers 403, not 404, for
+  a missing key without `s3:ListBucket`; (3) after a broker restart wiped the ephemeral ACLs, Spring Kafka stopped
+  the listener for good while the pod stayed Ready, so I set `auth-exception-retry-interval` and test for it.

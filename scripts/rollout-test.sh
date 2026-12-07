@@ -8,6 +8,9 @@
 #                      restart of pods that have NO preStop, then restore the manifests (another unmeasured rollout).
 #                      Used to measure what the preStop hook is for.
 # Output: summary on stdout; raw per-request results under $OUT_DIR (default: a new temp directory).
+# Env (defaults = kind): KUBE_CONTEXT (kind-photo-gallery), SECRETS_FILE (deploy/k8s/kind/.generated/secrets.env),
+#   APPLY_DIR (kustomization re-applied after --without-prestop; deploy/k8s/kind/.generated), API (http://localhost:8080).
+#   scripts/aws/80-demo.sh sets them for EKS.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -18,10 +21,13 @@ WITHOUT_PRESTOP=false
 if [[ "${1:-}" == "--without-prestop" ]]; then WITHOUT_PRESTOP=true; shift; fi
 THREADS="${1:-4}"
 GEN="$ROOT/deploy/k8s/kind/.generated"
-k() { kubectl --context kind-photo-gallery -n photo-gallery "$@"; }
+KUBE_CONTEXT="${KUBE_CONTEXT:-kind-photo-gallery}"
+SECRETS_FILE="${SECRETS_FILE:-$GEN/secrets.env}"
+APPLY_DIR="${APPLY_DIR:-$GEN}"
+k() { kubectl --context "$KUBE_CONTEXT" -n photo-gallery "$@"; }
 
-[[ -f "$GEN/secrets.env" ]] || { echo "run scripts/kind-up.sh first" >&2; exit 2; }
-DEMO_PASSWORD="$(grep '^DEMO_PASSWORD=' "$GEN/secrets.env" | cut -d= -f2-)"
+[[ -f "$SECRETS_FILE" ]] || { echo "$SECRETS_FILE missing (kind: run scripts/kind-up.sh first)" >&2; exit 2; }
+DEMO_PASSWORD="$(grep '^DEMO_PASSWORD=' "$SECRETS_FILE" | cut -d= -f2-)"
 export DEMO_PASSWORD API="${API:-http://localhost:8080}"
 OUT_DIR="${OUT_DIR:-$(mktemp -d)}"
 mkdir -p "$OUT_DIR"
@@ -49,7 +55,7 @@ wait "$LOAD_PID"
 
 if $WITHOUT_PRESTOP; then
   echo "== restoring manifests (unmeasured rollout)"
-  k apply -k "$GEN" >/dev/null
+  k apply -k "$APPLY_DIR" >/dev/null
   k rollout status "deployment/$TARGET" --timeout=300s
 fi
 

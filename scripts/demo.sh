@@ -110,7 +110,8 @@ album_status_is() { # <token> <albumId> <STATUS>
 }
 
 notification_logged() { # <albumId>
-  bash -c "$NOTIFY_LOGS_CMD" 2>/dev/null | grep "NOTIFICATION delivered" | grep -q "$1"
+  # grep -c, not grep -q: an early-exiting grep -q can SIGPIPE the producer and fail the pipeline (pipefail)
+  [[ "$(bash -c "$NOTIFY_LOGS_CMD" 2>/dev/null | grep "NOTIFICATION delivered" | grep -c "$1")" -gt 0 ]]
 }
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -145,7 +146,11 @@ printf 'this is not an image, whatever the name says' > "$WORK/fake.jpg"
 read -r BAD BAD_UPLOAD < <(upload "$ALICE" "$ALBUM" "$WORK/fake.jpg" image/jpeg)
 s=$(call POST "/api/photos/$GOOD/complete" "$ALICE"); expect 200 "$s" "optional /complete (HeadObject-verified)"
 
-step "5. Image processing -> Kafka (local invocation of the Lambda handler, not AWS Lambda)"
+if [[ "$PROCESS_CMD" == ":" ]]; then
+  step "5. Image processing -> Kafka (triggered by the S3 ObjectCreated event, not invoked by this script)"
+else
+  step "5. Image processing -> Kafka (local invocation of the Lambda handler, not AWS Lambda)"
+fi
 for pair in "$GOOD $GOOD_UPLOAD" "$BAD $BAD_UPLOAD"; do
   read -r pid uid <<< "$pair"
   key="originals/$ALBUM/$pid/$uid/source"

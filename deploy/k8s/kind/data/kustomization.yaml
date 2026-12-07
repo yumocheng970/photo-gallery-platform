@@ -1,0 +1,6 @@
+# Postgres + LocalStack for kind, shared by the plain-Kafka setup (../infra) and the Strimzi rehearsal (../../kind-strimzi).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - postgres.yaml
+  - localstack.yaml

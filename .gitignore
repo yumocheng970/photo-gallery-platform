@@ -7,3 +7,6 @@ target/
 
 # kind: generated secrets and image-tag overlay (never commit)
 deploy/k8s/kind/.generated/
+deploy/k8s/strimzi/.cache/
+deploy/aws/config.env
+deploy/aws/.generated/

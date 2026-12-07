@@ -40,11 +40,20 @@ public class KafkaProcessedEventPublisher implements ProcessedEventPublisher, Au
     }
 
     public static KafkaProcessedEventPublisher create(String bootstrapServers, Duration sendTimeout, StructuredLog log) {
-        return new KafkaProcessedEventPublisher(new KafkaProducer<>(producerConfig(bootstrapServers, sendTimeout)),
-                sendTimeout, log);
+        return create(bootstrapServers, KafkaSecurity.PLAINTEXT, sendTimeout, log);
+    }
+
+    public static KafkaProcessedEventPublisher create(String bootstrapServers, KafkaSecurity security,
+                                                      Duration sendTimeout, StructuredLog log) {
+        return new KafkaProcessedEventPublisher(
+                new KafkaProducer<>(producerConfig(bootstrapServers, security, sendTimeout)), sendTimeout, log);
     }
 
     static Properties producerConfig(String bootstrapServers, Duration sendTimeout) {
+        return producerConfig(bootstrapServers, KafkaSecurity.PLAINTEXT, sendTimeout);
+    }
+
+    static Properties producerConfig(String bootstrapServers, KafkaSecurity security, Duration sendTimeout) {
         Properties p = new Properties();
         p.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrapServers);
         p.put(ProducerConfig.CLIENT_ID_CONFIG, "image-lambda");
@@ -56,6 +65,7 @@ public class KafkaProcessedEventPublisher implements ProcessedEventPublisher, Au
         p.put(ProducerConfig.LINGER_MS_CONFIG, "0");
         p.put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, StringSerializer.class.getName());
         p.put(ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, StringSerializer.class.getName());
+        security.applyTo(p);
         return p;
     }
 

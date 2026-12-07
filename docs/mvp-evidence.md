@@ -462,3 +462,70 @@ setup-java v6.3.0, upload-artifact v7.0.2), concurrency group cancels superseded
   - `Render Kubernetes manifests`: **kustomize render OK** for `deploy/k8s/kind/infra` and `deploy/k8s/kind/apps`.
   - `Upload test reports`: skipped (runs only on failure).
 - Deferred (outside the MVP): pushing versioned images to a registry, a gated deployment workflow, GitHub OIDC.
+
+## Phase 7 preparation (local and offline only) (2026-12-06) — NO AWS RESOURCES, NO AWS ACCOUNT ACCESS
+
+Details, resource list, costs and gates: [`docs/aws-phase7-plan.md`](aws-phase7-plan.md). Everything below ran on
+this laptop or in the kind cluster. The `aws` and `eksctl` CLIs are not even installed here.
+
+### Code fixes for real AWS
+- `gallery-service` gains `software.amazon.awssdk:sts`: without it, the default credentials chain cannot use IRSA web
+  identity tokens. `IrsaCredentialsTest` resolves session credentials from a fake local STS and checks the presigned
+  URL carries `X-Amz-Security-Token`; with `sts` removed the test fails.
+- `S3ObjectStore.head`: 403 (real S3 for a missing key without `s3:ListBucket`, or a policy error) is now an explicit
+  `ObjectStoreAccessDeniedException` instead of an opaque 500; 404 still means "not uploaded". `S3ObjectStoreHeadTest`.
+- `image-lambda`: optional Kafka TLS + SCRAM (`KafkaSecurity`, env-driven, PEM truststore, SASL_PLAINTEXT refused,
+  hostname verification kept, password masked). `KafkaSecurityTest` (5 tests).
+- `spring.kafka.listener.auth-exception-retry-interval: 10s` in gallery-service and notification-worker, asserted by
+  `KafkaPipelineIT` and `NotificationWorkerIT` (finding from the rehearsal, below).
+
+### Strimzi rehearsal on kind (free)
+Strimzi 1.3.1 operator (release YAML pinned by sha256), Kafka 4.3.2 KRaft, 1 combined node, ephemeral storage,
+SCRAM-SHA-512 on both listeners, simple ACLs, TLS on the NodePort listener (`scripts/kind-strimzi-up.sh`, reversible
+with `scripts/kind-strimzi-down.sh`; the plain Kafka StatefulSet is scaled to 0 with its PVC kept).
+- **First attempt failed:** the image-lambda Job got `SSL handshake failed` connecting to `<node IP>:32100`.
+  `openssl s_client … | openssl x509 -ext subjectAltName` showed only in-cluster DNS names. After adding
+  `bootstrap.alternativeNames` + `brokers[0].advertisedHost` (node IPs), both ports presented `IP Address:172.19.0.2`
+  and the Job published over SASL_SSL with hostname verification on.
+- **Second finding:** after a broker restart, consumers logged `TOPIC_AUTHORIZATION_FAILED` and then
+  "Fatal consumer exception; stopping container" (no `authExceptionRetryInterval`), and the pods stayed Ready
+  while consuming nothing. Cause: ephemeral KRaft metadata (SCRAM credentials and ACLs) is lost on restart until the
+  User Operator re-creates it. Fix: the retry interval above. Re-test: broker pod deleted → Ready after 28 s;
+  gallery-service pods logged 82 and 68 auth exceptions, 0 "stopping container", 0 restarts; `scripts/kind-demo.sh`
+  passed 208 s after the delete.
+- Lesson recorded: rebuilding images under the same tag produced no rollout (old code kept running), so the
+  rehearsal used a new tag (`b9300cd-p7a`). An old pod showing `Error` during a rollout was exit code 143
+  (SIGTERM, graceful), which is normal.
+- Final runs after all changes (2026-12-06): `scripts/kind-demo.sh` → **DEMO PASSED** (image-lambda via SASL_SSL
+  NodePort). `scripts/rollout-test.sh gallery-service` (default kind parameters, Strimzi mode, 4 threads):
+  **0 failed of 9,215 requests**, p50 27 ms, p99 147 ms, but **max 60.3 s**. 4 requests (all threads) stalled
+  together at the same moment while the Strimzi operator failed a liveness probe, and the host showed 835 MiB of
+  swap in use and CPU pressure (some avg60 14.6). Attributed to laptop resource pressure (single-node kind + Strimzi
+  on 7.4 GiB / WSL2); **not proven**. The Phase 5 numbers (plain Kafka) stand as measured then.
+- Working-set memory measured from the containers' cgroups on kind: Kafka broker 734 MiB, topic operator 167,
+  user operator 176, cluster operator 243, gallery-service 422/478, gateway 294/305, notification-worker 272,
+  Postgres 91 MiB. These feed the EKS capacity table.
+
+### EKS / AWS configuration (validated offline only)
+- `deploy/k8s/eks/` overlay + `deploy/aws/` templates + `scripts/aws/00…99`, dry-run by default (`CONFIRM_AWS=yes`
+  required to run anything; dry-run never contacts AWS and needs no credentials).
+- `scripts/aws/dry-run-all.sh`: all 11 steps run to completion, printing commands. `bash -n` and shellcheck
+  (koalaman/shellcheck:stable, `-S warning`) are clean for every new or changed script. Shellcheck also found a
+  real race in `demo.sh`: `grep -q` under `pipefail` can SIGPIPE its producer. Fixed with `grep -c`.
+- Rendered EKS manifests: `kubectl apply --dry-run=server` against the kind API server (Strimzi CRDs installed)
+  accepted all objects; nothing was persisted.
+- Rendered eksctl ClusterConfig validated against eksctl 0.225.0's JSON schema (`eksctl utils schema`, run in a
+  container with `--network none`): 0 errors; a deliberate typo is detected. `eksctl create cluster --dry-run` could
+  not be used offline (it calls STS first) and was not run with credentials.
+
+### Real vs not verified
+- Real (local): Strimzi on kind, SASL_SSL/SCRAM/ACL client path, hostname verification with IP SANs, auth-retry
+  behaviour after a broker restart, IRSA credential resolution against a *fake* STS.
+- Not verified until the approved AWS run: real STS/IRSA, real S3 events, Lambda in a VPC, the gateway endpoint,
+  security groups, ECR pulls, EKS capacity, eksctl's CloudFormation, costs.
+
+### `./mvnw -B clean verify` (2026-12-06, all Phase 7 prep changes, kind cluster running alongside)
+BUILD SUCCESS in 2 min 30 s: **148 unit + 82 integration tests, 0 failures, 0 errors, 0 skipped** (common-events 12;
+gallery-service 27 unit + 63 IT; image-lambda 109 unit + 8 IT; notification-worker 3 IT; gateway 8 IT). The +10 unit
+tests are `IrsaCredentialsTest` (1), `S3ObjectStoreHeadTest` (4) and `KafkaSecurityTest` (5); the +2 ITs are the
+auth-retry assertions. The GitHub Actions numbers above (138 + 80) are for commit `b9300cd`, before these changes.

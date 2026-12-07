@@ -27,6 +27,9 @@ spring:
     listener:
       ack-mode: record
       concurrency: 3
+      # Without this, a SASL authentication/authorization failure STOPS the listener container for good while the
+      # Pod stays Ready (found in the Strimzi rehearsal: credentials/ACLs briefly missing after a broker restart).
+      auth-exception-retry-interval: 10s
 
 server:
   port: ${SERVER_PORT:8082}

@@ -1,0 +1,57 @@
+# EKS overlay for the ONE-TIME Phase 7-lite demonstration (not run yet). Differences from kind:
+#   - Kafka: Strimzi component (SCRAM, ACLs, TLS NodePort listener for the Lambda) instead of a plain StatefulSet
+#   - S3: real AWS S3 (no endpoint override, virtual-hosted style), credentials via IRSA (ServiceAccount below)
+#   - Postgres: ephemeral (emptyDir); no LocalStack
+#   - presigned URL TTLs 5 min: with IRSA, URLs are signed with temporary credentials and stop working when that
+#     session ends, so keep TTLs short
+# scripts/aws/40-k8s.sh renders deploy/aws/.generated/k8s/ on top of this with: ECR image names + tag, bucket name,
+# IRSA role ARN, and the node InternalIPs for the Kafka external listener certificate.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: photo-gallery
+resources:
+  - namespace.yaml
+  - ../base
+  - postgres.yaml
+  - serviceaccount.yaml
+components:
+  - ../strimzi
+configMapGenerator:
+  - name: app-config
+    literals:
+      - KAFKA_BOOTSTRAP_SERVERS=photo-kafka-kafka-bootstrap:9092
+      - DB_URL=jdbc:postgresql://postgres:5432/gallery
+      - NOTIFICATION_DB_URL=jdbc:postgresql://postgres:5432/notifications
+      - S3_BUCKET=REPLACED-BY-GENERATED-OVERLAY
+      - S3_PATH_STYLE=false
+      - AWS_REGION=us-east-1
+      - S3_PRESIGN_PUT_TTL=PT5M
+      - S3_PRESIGN_GET_TTL=PT5M
+patches:
+  - target: {kind: Deployment, name: gallery-service}
+    patch: |-
+      - op: add
+        path: /spec/template/spec/serviceAccountName
+        value: gallery-service
+  # Two nodes in two AZs: spread each replicated Deployment across nodes so one node loss keeps a replica serving
+  # and the memory requests are balanced (see the capacity table in docs/aws-phase7-plan.md).
+  - target: {kind: Deployment, name: gallery-service}
+    patch: |-
+      - op: add
+        path: /spec/template/spec/topologySpreadConstraints
+        value:
+          - maxSkew: 1
+            topologyKey: kubernetes.io/hostname
+            whenUnsatisfiable: ScheduleAnyway
+            labelSelector:
+              matchLabels: {app.kubernetes.io/name: gallery-service}
+  - target: {kind: Deployment, name: gateway}
+    patch: |-
+      - op: add
+        path: /spec/template/spec/topologySpreadConstraints
+        value:
+          - maxSkew: 1
+            topologyKey: kubernetes.io/hostname
+            whenUnsatisfiable: ScheduleAnyway
+            labelSelector:
+              matchLabels: {app.kubernetes.io/name: gateway}

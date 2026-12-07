@@ -77,6 +77,19 @@
             </exclusions>
         </dependency>
 
+        <!-- STS: required by the default credentials chain to use web-identity tokens (EKS IRSA). Without it the
+             chain silently skips IRSA and S3 calls fail on EKS. Not needed locally (LocalStack static keys). -->
+        <dependency>
+            <groupId>software.amazon.awssdk</groupId>
+            <artifactId>sts</artifactId>
+            <exclusions>
+                <exclusion>
+                    <groupId>software.amazon.awssdk</groupId>
+                    <artifactId>netty-nio-client</artifactId>
+                </exclusion>
+            </exclusions>
+        </dependency>
+
         <!-- Tests -->
         <dependency>
             <groupId>org.springframework.boot</groupId>

@@ -7,6 +7,7 @@ import com.photogallery.imagelambda.log.StructuredLog;
 import com.photogallery.imagelambda.pipeline.BatchProcessor;
 import com.photogallery.imagelambda.pipeline.PhotoProcessor;
 import com.photogallery.imagelambda.publish.KafkaProcessedEventPublisher;
+import com.photogallery.imagelambda.publish.KafkaSecurity;
 import java.time.Duration;
 import com.photogallery.imagelambda.publish.ProcessedEventPublisher;
 import com.photogallery.imagelambda.storage.ObjectStorage;
@@ -29,8 +30,11 @@ public final class ImageLambdaFactory {
         LambdaConfig config = LambdaConfig.fromEnv(System.getenv());
         StructuredLog log = StructuredLog.stdout();
         // The only place the transport is chosen. One producer per execution environment, reused across invocations.
+        KafkaSecurity security = KafkaSecurity.fromEnv(System.getenv());
+        log.info("kafka.config", java.util.Map.of("bootstrap", requiredEnv("KAFKA_BOOTSTRAP_SERVERS"),
+                "security", security.toString()));
         ProcessedEventPublisher publisher = KafkaProcessedEventPublisher.create(
-                requiredEnv("KAFKA_BOOTSTRAP_SERVERS"), Duration.ofSeconds(15), log);
+                requiredEnv("KAFKA_BOOTSTRAP_SERVERS"), security, Duration.ofSeconds(15), log);
         return build(config, new S3ObjectStorage(s3Client(config), config.bucket()), publisher, log, Clock.systemUTC());
     }
 

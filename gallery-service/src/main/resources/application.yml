@@ -31,6 +31,9 @@ spring:
     listener:
       ack-mode: record                  # commit each record's offset right after its DB transaction committed
       concurrency: 3                    # one consumer thread per partition
+      # Without this, a SASL authentication/authorization failure STOPS the listener container for good while the
+      # Pod stays Ready (found in the Strimzi rehearsal: credentials/ACLs briefly missing after a broker restart).
+      auth-exception-retry-interval: 10s
 
 server:
   port: ${SERVER_PORT:8081}

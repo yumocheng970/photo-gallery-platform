@@ -73,6 +73,16 @@ class NotificationWorkerIT {
     @Autowired
     ObjectMapper json;
 
+    @Autowired
+    org.springframework.kafka.config.KafkaListenerEndpointRegistry listenerRegistry;
+
+    @Test
+    void listenerRetriesAfterAuthenticationFailuresInsteadOfStopping() {
+        assertThat(listenerRegistry.getListenerContainers()).isNotEmpty().allSatisfy(c ->
+                assertThat(c.getContainerProperties().getAuthExceptionRetryInterval())
+                        .isEqualTo(java.time.Duration.ofSeconds(10)));
+    }
+
     @Test
     void duplicateAlbumReadyEventsProduceExactlyOneNotification(CapturedOutput output) throws Exception {
         UUID album = UUID.randomUUID();

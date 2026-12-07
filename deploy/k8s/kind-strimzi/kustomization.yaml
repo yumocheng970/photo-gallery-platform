@@ -1,0 +1,24 @@
+# Strimzi REHEARSAL on kind (free): the AWS Kafka design (Strimzi, SCRAM, ACLs, TLS NodePort listener advertising
+# the node InternalIP) exercised locally before any AWS spend. Same namespace and Services as deploy/k8s/kind/apps,
+# Kafka replaced by the Strimzi component. Applied by scripts/kind-strimzi-up.sh; undone by scripts/kind-up.sh.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: photo-gallery
+resources:
+  - ../base
+  - ../kind/data
+components:
+  - ../strimzi
+configMapGenerator:
+  - name: app-config
+    literals:
+      - KAFKA_BOOTSTRAP_SERVERS=photo-kafka-kafka-bootstrap:9092
+      - DB_URL=jdbc:postgresql://postgres:5432/gallery
+      - NOTIFICATION_DB_URL=jdbc:postgresql://postgres:5432/notifications
+      - S3_BUCKET=photo-gallery-local
+      - S3_ENDPOINT=http://localstack:4566
+      - S3_PRESIGN_ENDPOINT=http://localhost:4566
+      - S3_PATH_STYLE=true
+      - S3_EMULATOR_ACCESS_KEY=test
+      - S3_EMULATOR_SECRET_KEY=test
+      - AWS_REGION=us-east-1

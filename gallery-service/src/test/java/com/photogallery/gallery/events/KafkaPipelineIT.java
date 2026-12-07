@@ -20,6 +20,9 @@ import org.apache.kafka.clients.producer.RecordMetadata;
 import org.apache.kafka.common.header.Header;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.kafka.config.KafkaListenerEndpointRegistry;
+import org.springframework.kafka.listener.MessageListenerContainer;
 
 /** Real Kafka (apache/kafka:3.9.2) + real Postgres: delivery, dedupe, retries and dead-lettering end to end. */
 class KafkaPipelineIT extends IntegrationTestBase {
@@ -39,6 +42,17 @@ class KafkaPipelineIT extends IntegrationTestBase {
         UUID photoId = uploadPhoto(alice, albumId, fakeJpeg(100));
         mvc.perform(auth(post("/api/photos/{id}/complete", photoId), alice)).andExpect(status().isOk());
         return photoId;
+    }
+
+    @Autowired
+    KafkaListenerEndpointRegistry listenerRegistry;
+
+    @Test
+    void listenerContainersRetryAfterAuthenticationFailuresInsteadOfStopping() {
+        // A SASL auth/authz failure (e.g. credentials or ACLs briefly missing after a broker restart) must not stop
+        // the consumer for good while the Pod stays Ready. Seen in the Strimzi rehearsal before this was configured.
+        assertThat(listenerRegistry.getListenerContainers()).isNotEmpty().allSatisfy((MessageListenerContainer c) ->
+                assertThat(c.getContainerProperties().getAuthExceptionRetryInterval()).isEqualTo(Duration.ofSeconds(10)));
     }
 
     @Test

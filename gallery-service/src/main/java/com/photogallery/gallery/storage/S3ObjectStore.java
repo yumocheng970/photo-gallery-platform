@@ -72,6 +72,12 @@ public class S3ObjectStore implements ObjectStore {
             if (e.statusCode() == 404) {
                 return Optional.empty();
             }
+            if (e.statusCode() == 403) {
+                // Real S3 answers 403 (not 404) for a MISSING key when the caller lacks s3:ListBucket, so "not
+                // uploaded yet" and "no permission" look the same. Never guess: fail loudly with the likely fix.
+                // LocalStack (no IAM) always answers 404, so this only shows up on AWS.
+                throw new ObjectStoreAccessDeniedException(key, e);
+            }
             throw e;
         }
     }

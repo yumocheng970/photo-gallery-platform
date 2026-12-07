@@ -1,0 +1,87 @@
+# Strimzi-managed Kafka (KRaft) for the Strimzi rehearsal on kind and for the one-time EKS demonstration.
+# ONE combined controller+broker node, replication factor 1: no broker replication, a demo cluster only.
+# Storage is EPHEMERAL (emptyDir): a broker Pod restart loses all topics/offsets. Chosen for a single-session demo so
+# no EBS volume (and no EBS CSI driver) is needed on EKS and nothing can be left behind after teardown.
+#
+# Listeners
+#   scram    9092  internal, no TLS, SCRAM-SHA-512   in-cluster apps (gallery-service, notification-worker)
+#   external 9094  nodeport, TLS,    SCRAM-SHA-512   image-lambda from OUTSIDE the cluster network (AWS Lambda in
+#                                                    the VPC). Advertises the node InternalIP + a fixed NodePort.
+# Authorization: simple ACLs per KafkaUser (users.yaml). No superusers besides Strimzi's own operators.
+apiVersion: kafka.strimzi.io/v1
+kind: KafkaNodePool
+metadata:
+  name: dual-role
+  labels:
+    strimzi.io/cluster: photo-kafka
+spec:
+  replicas: 1
+  roles:
+    - controller
+    - broker
+  storage:
+    type: jbod
+    volumes:
+      - id: 0
+        type: ephemeral
+        sizeLimit: 2Gi
+        kraftMetadata: shared
+  resources:
+    requests: {cpu: 250m, memory: 1Gi}
+    limits: {memory: 1Gi}
+  jvmOptions:
+    "-Xms": 512m
+    "-Xmx": 512m
+---
+apiVersion: kafka.strimzi.io/v1
+kind: Kafka
+metadata:
+  name: photo-kafka
+spec:
+  kafka:
+    version: 4.3.2
+    metadataVersion: 4.3-IV0
+    listeners:
+      - name: scram
+        port: 9092
+        type: internal
+        tls: false
+        authentication:
+          type: scram-sha-512
+      - name: external
+        port: 9094
+        type: nodeport
+        tls: true
+        authentication:
+          type: scram-sha-512
+        # Strimzi's broker certificate only has in-cluster DNS names. A client outside the cluster dials a node IP,
+        # so TLS hostname verification fails (seen in the kind rehearsal) unless the node IPs are added: the deploy
+        # script patches bootstrap.alternativeNames (all node InternalIPs) and brokers[0].advertisedHost (one node
+        # InternalIP), which Strimzi also writes into the certificate SANs. externalTrafficPolicy Cluster lets any
+        # node forward the NodePort to the broker, so the advertised node need not run the broker Pod.
+        configuration:
+          preferredNodePortAddressType: InternalIP
+          externalTrafficPolicy: Cluster
+          bootstrap:
+            nodePort: 32100
+          brokers:
+            - broker: 0
+              nodePort: 32101
+    authorization:
+      type: simple
+    config:
+      offsets.topic.replication.factor: 1
+      transaction.state.log.replication.factor: 1
+      transaction.state.log.min.isr: 1
+      default.replication.factor: 1
+      min.insync.replicas: 1
+      auto.create.topics.enable: false
+  entityOperator:
+    topicOperator:
+      resources:
+        requests: {cpu: 100m, memory: 256Mi}
+        limits: {memory: 256Mi}
+    userOperator:
+      resources:
+        requests: {cpu: 100m, memory: 256Mi}
+        limits: {memory: 256Mi}

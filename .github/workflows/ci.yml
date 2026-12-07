@@ -55,4 +55,11 @@ jobs:
         run: |
           kubectl kustomize deploy/k8s/kind/infra > /dev/null
           kubectl kustomize deploy/k8s/kind/apps > /dev/null
+          kubectl kustomize deploy/k8s/kind-strimzi > /dev/null
+          kubectl kustomize deploy/k8s/eks > /dev/null
           echo "kustomize render OK"
+      - name: Check AWS scripts (dry-run only, no credentials, never contacts AWS)
+        run: |
+          for f in scripts/aws/*.sh; do bash -n "$f"; done
+          scripts/aws/dry-run-all.sh > /dev/null
+          echo "AWS dry-run OK"
