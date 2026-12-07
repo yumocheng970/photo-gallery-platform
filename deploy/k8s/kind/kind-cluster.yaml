@@ -1,0 +1,12 @@
+# Local single-node kind cluster. Ports are bound to 127.0.0.1 only.
+#   127.0.0.1:8080 -> NodePort 30080 (gateway, the API entry point)
+#   127.0.0.1:4566 -> NodePort 30566 (LocalStack S3, for presigned PUT/GET from the host)
+# One node: replicas: 2 demonstrates rolling updates and readiness gating, NOT tolerance of node failure.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: photo-gallery
+nodes:
+  - role: control-plane
+    extraPortMappings:
+      - {containerPort: 30080, hostPort: 8080, listenAddress: "127.0.0.1", protocol: TCP}
+      - {containerPort: 30566, hostPort: 4566, listenAddress: "127.0.0.1", protocol: TCP}

@@ -16,13 +16,16 @@
 #   NOTIFY_LOGS_CMD  command printing notification-worker logs (e.g. "cat /tmp/worker.log" or
 #                  "kubectl logs deploy/notification-worker"); if unset, the notification check is skipped
 #   TIMEOUT        seconds to wait for asynchronous steps (default 60)
+#   DEMO_ENV_FILE  env file to load (default .env; kind: deploy/k8s/kind/.generated/secrets.env).
+#                  Values in it override the same variables from the calling shell.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-if [[ -f "$ROOT/.env" ]]; then
+ENV_FILE="${DEMO_ENV_FILE:-$ROOT/.env}"
+if [[ -f "$ENV_FILE" ]]; then
   set -a
-  # shellcheck disable=SC1091
-  . "$ROOT/.env"
+  # shellcheck disable=SC1090
+  . "$ENV_FILE"
   set +a
 fi
 API="${API:-http://localhost:8080}"

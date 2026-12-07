@@ -1,0 +1,71 @@
+# notification-worker: consumes album.ready and logs one notification per album (deduplicated in its own database).
+# One replica is enough for a log-only MVP; more replicas would just share the topic's 3 partitions.
+# No Service: nothing calls it (the kubelet probes the Pod IP directly).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: notification-worker
+  labels: &labels
+    app.kubernetes.io/name: notification-worker
+    app.kubernetes.io/part-of: photo-gallery
+spec:
+  replicas: 1
+  revisionHistoryLimit: 3
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: notification-worker
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    metadata:
+      labels: *labels
+    spec:
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 45
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: notification-worker
+          image: photo-gallery/notification-worker:dev
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8082
+          env:
+            - name: KAFKA_BOOTSTRAP_SERVERS
+              valueFrom: {configMapKeyRef: {name: app-config, key: KAFKA_BOOTSTRAP_SERVERS}}
+            - name: NOTIFICATION_DB_URL
+              valueFrom: {configMapKeyRef: {name: app-config, key: NOTIFICATION_DB_URL}}
+            - name: NOTIFICATION_DB_PASSWORD
+              valueFrom: {secretKeyRef: {name: app-secrets, key: NOTIFICATION_DB_PASSWORD}}
+          resources:
+            requests: {cpu: 100m, memory: 256Mi}
+            limits: {memory: 512Mi}
+          startupProbe:
+            httpGet: {path: /actuator/health/liveness, port: http}
+            periodSeconds: 5
+            failureThreshold: 36
+          readinessProbe:
+            httpGet: {path: /actuator/health/readiness, port: http}
+            periodSeconds: 10
+            timeoutSeconds: 2
+          livenessProbe:
+            httpGet: {path: /actuator/health/liveness, port: http}
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - {name: tmp, emptyDir: {}}

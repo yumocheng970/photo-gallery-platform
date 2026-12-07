@@ -1,0 +1,76 @@
+# Single PostgreSQL instance with a PersistentVolumeClaim (kind's default local-path StorageClass).
+# Two databases: gallery (gallery-service) and notifications (notification-worker), created by the init script.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres
+  labels: &labels
+    app.kubernetes.io/name: postgres
+    app.kubernetes.io/part-of: photo-gallery
+spec:
+  serviceName: postgres
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: postgres
+  template:
+    metadata:
+      labels: *labels
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: postgres
+          image: postgres:16.16
+          ports:
+            - {name: pg, containerPort: 5432}
+          env:
+            - {name: POSTGRES_DB, value: gallery}
+            - {name: POSTGRES_USER, value: gallery}
+            - name: POSTGRES_PASSWORD
+              valueFrom: {secretKeyRef: {name: app-secrets, key: DB_PASSWORD}}
+            - name: NOTIFICATION_DB_PASSWORD
+              valueFrom: {secretKeyRef: {name: app-secrets, key: NOTIFICATION_DB_PASSWORD}}
+            - {name: PGDATA, value: /var/lib/postgresql/data/pgdata}   # subdirectory of the volume mount
+          resources:
+            requests: {cpu: 100m, memory: 256Mi}
+            limits: {memory: 512Mi}
+          readinessProbe:
+            # -h 127.0.0.1: during first-start initialisation Postgres listens on the Unix socket only, so a TCP
+            # check is not ready until the init scripts have finished and the real server is up.
+            exec: {command: [pg_isready, -h, 127.0.0.1, -U, gallery, -d, gallery]}
+            periodSeconds: 5
+            timeoutSeconds: 3
+          livenessProbe:
+            exec: {command: [pg_isready, -h, 127.0.0.1, -U, gallery, -d, gallery]}
+            initialDelaySeconds: 30
+            periodSeconds: 15
+            timeoutSeconds: 5
+          volumeMounts:
+            - {name: data, mountPath: /var/lib/postgresql/data}
+            - {name: init, mountPath: /docker-entrypoint-initdb.d, readOnly: true}
+      volumes:
+        - name: init
+          configMap:
+            name: pg-init
+            items:
+              - {key: init-notifications.sh, path: 10-notifications.sh}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests: {storage: 1Gi}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  labels:
+    app.kubernetes.io/name: postgres
+    app.kubernetes.io/part-of: photo-gallery
+spec:
+  selector:
+    app.kubernetes.io/name: postgres
+  ports:
+    - {name: pg, port: 5432, targetPort: pg}

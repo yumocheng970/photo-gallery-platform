@@ -1,0 +1,110 @@
+# gallery-service: REST API, album/photo state, photo.processed/photo.rejected consumer, outbox relay.
+# Not exposed outside the cluster: the gateway is the only entry point.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gallery-service
+  labels: &labels
+    app.kubernetes.io/name: gallery-service
+    app.kubernetes.io/part-of: photo-gallery
+spec:
+  replicas: 2
+  revisionHistoryLimit: 3
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: gallery-service
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0   # never drop below 2 ready pods during a rollout
+      maxSurge: 1         # start one new pod, wait until it is READY, then stop an old one
+  template:
+    metadata:
+      labels: *labels
+    spec:
+      # Kubernetes would otherwise inject KAFKA_PORT=tcp://... style variables for every Service; they collide with
+      # application variables (and the Kafka image treats KAFKA_* variables as broker config).
+      enableServiceLinks: false
+      # > preStop sleep + Spring graceful shutdown (spring.lifecycle.timeout-per-shutdown-phase, default 30s).
+      terminationGracePeriodSeconds: 45
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: gallery-service
+          image: photo-gallery/gallery-service:dev   # tag replaced by the generated kind overlay
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8081
+          envFrom:
+            - configMapRef:
+                name: app-config
+          env:
+            - name: SPRING_PROFILES_ACTIVE
+              value: demo                 # seeds the demo users with DEMO_PASSWORD
+            - name: DB_PASSWORD
+              valueFrom: {secretKeyRef: {name: app-secrets, key: DB_PASSWORD}}
+            - name: JWT_SECRET
+              valueFrom: {secretKeyRef: {name: app-secrets, key: JWT_SECRET}}
+            - name: DEMO_PASSWORD
+              valueFrom: {secretKeyRef: {name: app-secrets, key: DEMO_PASSWORD}}
+          resources:
+            requests: {cpu: 250m, memory: 512Mi}   # measured working set ~460 MiB under load (kind)
+            limits: {memory: 768Mi}       # no CPU limit: throttling would slow JVM start-up; requests still schedule
+          startupProbe:                   # liveness/readiness only start counting after the app has started
+            httpGet: {path: /actuator/health/liveness, port: http}
+            periodSeconds: 5
+            failureThreshold: 36          # up to 3 minutes for Flyway + Spring start on a busy laptop
+          readinessProbe:                 # READY = accepting traffic; Spring flips it to OUT_OF_SERVICE on SIGTERM
+            httpGet: {path: /actuator/health/readiness, port: http}
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 2
+          livenessProbe:                  # restart only a wedged JVM; does NOT check the DB (that would restart
+            httpGet: {path: /actuator/health/liveness, port: http}   # every pod during a DB outage)
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          lifecycle:
+            preStop:
+              # Endpoint removal propagates to kube-proxy and to the gateway's connection pool asynchronously. Keep
+              # serving for a few seconds after termination starts, so requests routed during that window still
+              # succeed; only then does SIGTERM start Spring's graceful shutdown. (Measured: docs/mvp-evidence.md.)
+              sleep: {seconds: 5}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - {name: tmp, emptyDir: {}}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: gallery-service
+  labels:
+    app.kubernetes.io/name: gallery-service
+    app.kubernetes.io/part-of: photo-gallery
+spec:
+  selector:
+    app.kubernetes.io/name: gallery-service
+  ports:
+    - name: http
+      port: 8081
+      targetPort: http
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: gallery-service
+spec:
+  minAvailable: 1     # voluntary evictions (node drain) keep at least one pod serving
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: gallery-service

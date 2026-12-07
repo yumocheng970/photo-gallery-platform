@@ -107,7 +107,7 @@ On SIGTERM, the app shut down cleanly (JPA and Hikari closed).
 - `common-events` (new): `PhotoProcessedEvent` (schema v1), `EventIds.stable(photoId, uploadId, eventType)` (name-based UUID), `Topics`. No runtime dependencies, no entities, no logic.
 - `image-lambda` (new, plain Java 21, no Spring): `S3ObjectCreatedHandler` → `BatchProcessor` → `PhotoProcessor` → `ImageDecoder` / `ImageRenderer` / `Watermark` → `ObjectStorage` (S3) → `ProcessedEventPublisher`.
 - `LoggingProcessedEventPublisher` is a **local placeholder only**. It logs the event with `"transport":"NONE: Phase 2 logging placeholder, not sent to Kafka"`. **No Kafka exists in Phase 2.**
-- `scripts/run-image-lambda.sh` + `scripts/events/s3-object-created.template.json`: local invocation of the real handler class with a real-format S3 notification.
+- `scripts/run-image-lambda.sh` + the bundled `events/s3-object-created.template.json` (moved from `scripts/events/` into image-lambda resources in Phase 5): local invocation of the real handler class with a real-format S3 notification.
 - `scripts/fixtures/generate_image_fixtures.py`: regenerates the committed fixtures and the watermark PNG (Pillow 11.3.0, dev-time only).
 - Shaded jar `image-lambda/target/image-lambda-0.1.0-SNAPSHOT.jar` (≈18.7 MB) is **built, not deployed**.
 
@@ -341,3 +341,93 @@ the gateway returned 500 in 35 ms, which led to the 503 filter above (re-verifie
 - **Real:** gateway routing over HTTP, every service as a separate JVM, Kafka/Postgres/LocalStack in compose.
 - **Local stand-in:** image processing invoked by `run-image-lambda.sh` (plain JVM), not an S3-triggered Lambda.
 - **Limitations:** the rate limit is per gateway instance and in memory; no TLS on the local gateway.
+
+## Phase 5: containers and local Kubernetes (kind) (2026-12-06) — COMPLETE
+
+### What was built
+- **Images** (`deploy/docker/`): one Dockerfile for the three Spring Boot services (`--build-arg MODULE=…`), built
+  from the jar Maven already tested (no rebuild inside Docker). Spring Boot `jarmode=tools extract --layers` gives
+  cached dependency layers. Base `eclipse-temurin:21.0.13.1_2-jre-noble` (pinned), non-root uid 10001,
+  exec-form `ENTRYPOINT` (java is PID 1 and receives SIGTERM), `-XX:MaxRAMPercentage=60 -XX:+ExitOnOutOfMemoryError`.
+  A separate `image-lambda.Dockerfile` runs the shaded jar through `LocalRunner` (a **local runner image, not an
+  AWS Lambda container image**). `.dockerignore` whitelists only the four jars (so `.env` can never enter a build
+  context). `scripts/build-images.sh [tag]` tags images with the git short SHA (`-dirty` for uncommitted trees).
+  Sizes: gallery-service 594 MB, notification-worker 504 MB, gateway 487 MB, image-lambda 485 MB (JRE ~ 270 MB).
+- **`LocalRunner --key <originalKey> [--bucket b]`**: builds the S3 notification from a template bundled in the jar
+  (moved from `scripts/events/` to `image-lambda/src/main/resources/events/`), so a container needs no extra files.
+  `LocalRunnerTest` (4 unit tests) covers the template, bucket override and key validation.
+- **Kustomize manifests** (`deploy/k8s/`): `base/` = gallery-service ×2, gateway ×2, notification-worker ×1;
+  `kind/infra/` = Postgres StatefulSet (PVC), single-broker KRaft Kafka StatefulSet (PVC) + topic Job, LocalStack;
+  `kind/apps/` = kind overlay with the `app-config` ConfigMap (hash-suffixed, so a config change rolls the pods).
+  - RollingUpdate `maxUnavailable: 0, maxSurge: 1`; PodDisruptionBudgets `minAvailable: 1`.
+  - startup / readiness / liveness probes on Spring's `/actuator/health/{liveness,readiness}`; liveness does not
+    check the DB (a DB outage must not restart every pod).
+  - `preStop: sleep 5s` + Spring graceful shutdown + `terminationGracePeriodSeconds: 45` (measured below).
+  - memory requests/limits, no CPU limits; `runAsNonRoot`, `readOnlyRootFilesystem` (+ `/tmp` emptyDir),
+    all capabilities dropped, `seccompProfile: RuntimeDefault`, `enableServiceLinks: false` (otherwise the Service
+    named `kafka` injects `KAFKA_PORT=tcp://…`, which the Kafka image would treat as broker config).
+  - Secrets: `scripts/kind-up.sh` generates random values once into `deploy/k8s/kind/.generated/secrets.env`
+    (git-ignored, mode 600) and creates the Secret `app-secrets`; values are never printed. Each Pod gets only the
+    keys it needs (notification-worker cannot read the gallery DB password).
+  - Networking: Kafka advertises `kafka:9092` (Service DNS); apps use `postgres`, `localstack`, `gallery-service`
+    Service names. Only the gateway (NodePort 30080 → host 127.0.0.1:8080) and LocalStack (30566 → 127.0.0.1:4566,
+    for presigned URLs, which are signed for `localhost:4566`) are reachable from the host. Kafka is not exposed.
+- **Scripts:** `kind-up.sh [--build] [tag]`, `kind-down.sh`, `kind-process.sh <key>` (image-lambda as a one-off
+  Kubernetes Job inside the cluster), `kind-demo.sh` (runs `demo.sh` against kind), `rollout-test.sh`.
+
+### Environment
+WSL2 (kernel 6.18), 16 vCPU, 7.4 GiB RAM, Docker 29.1.3 (legacy builder), kind v0.33.0 (node: Kubernetes
+v1.37.0), kubectl v1.37.3. Single-node cluster: `replicas: 2` demonstrates rolling updates and readiness gating,
+not node-failure tolerance.
+
+### Results
+- `scripts/kind-up.sh --build`: cluster create + image build/load + deploy in **2 min 49 s**; every pod Ready.
+- `scripts/kind-demo.sh` → **DEMO PASSED** (all steps, 16 s), including image processing as an in-cluster Job,
+  Kafka consumer updates, outbox → `album.ready` → notification-worker log, presigned GET of the watermarked image.
+- After stopping and restarting the kind node container (`docker stop/start`): pods restarted, Postgres/Kafka data
+  survived on their PVCs, and `kind-demo.sh` passed again. LocalStack's objects did not survive (in-memory).
+- Graceful shutdown observed in a terminating gallery-service pod's log: Kafka consumers sent LeaveGroup → Tomcat
+  "Commencing graceful shutdown … complete" → Hikari pool closed.
+- Measured working set under load (`crictl stats`): gallery-service ~460 MiB each, gateway ~240 MiB,
+  notification-worker ~230 MiB, Kafka ~360 MiB, LocalStack ~170 MiB, Postgres ~115 MiB, kube-apiserver ~320 MiB;
+  kind node total 3.6 GiB. gallery-service's memory request was raised from 384 Mi to 512 Mi after this.
+
+### Measured rollout test (`scripts/rollout-test.sh`, 2026-12-06)
+Closed-loop load from the host through the gateway: 4 threads alternating `GET /api/albums/{id}` and
+`POST …/photos/uploads` (DB insert + presign), each request on a new TCP connection (gateway → gallery-service uses
+pooled keep-alive connections). 10 s steady state, `kubectl rollout restart`, wait for `rollout status`, 10 s more.
+"Without preStop" removes the hook first and measures the restart of pods that have none.
+
+| Restarted deployment | preStop | Requests | Failed | p50 / p95 / p99 / max | Rollout took |
+|---|---|---|---|---|---|
+| gallery-service | sleep 5s | 18,480 | **0** | 11 / 19 / 27 / 1036 ms | 37.6 s |
+| gallery-service | none | 16,852 | **3** (500 ×2, 503 ×1) | 11 / 19 / 26 / 2010 ms | 32.3 s |
+| gateway | sleep 5s | 15,292 | **0** | 10 / 16 / 21 / 830 ms | 21.8 s |
+| gateway | none | 18,530 | **278** (connection reset / broken pipe) | 8 / 13 / 18 / 815 ms | 22.4 s |
+
+Why the failures without preStop (from the logs): when a pod gets SIGTERM it stops accepting connections at once,
+but removing it from the Service endpoints (kube-proxy rules, the gateway's connection pool) happens
+asynchronously. gallery-service: the gateway reused pooled keep-alive connections that the stopping Tomcat had
+closed (`PrematureCloseException: Connection prematurely closed BEFORE response` → 500) and one new connection hit
+the 2 s connect timeout (→ 503). gateway: new host connections were still routed by kube-proxy to the stopping pod
+for ~11 s (connection reset). With a 5 s preStop sleep the pod keeps serving until routing has converged.
+
+What this does **not** show: zero loss in general. It is one run per row on one laptop, a single node, 4 client
+threads (~320–440 req/s), no node failure, no retries in the client or gateway. A longer or busier upstream would
+need a longer sleep or retries for idempotent requests.
+
+### `./mvnw -B clean verify` (2026-12-06, all modules)
+**138 unit + 80 integration tests, 0 failures, 0 errors, 0 skipped**, BUILD SUCCESS, 13 min 42 s (kind node paused
+during the run to leave memory for Testcontainers).
+
+### Real vs simulated in Phase 5
+- **Real:** container images, a real Kubernetes API/scheduler/kube-proxy (kind), probes, rolling updates, PDBs,
+  Secrets/ConfigMaps, StatefulSets with PVCs, in-cluster Service DNS, Kafka and Postgres in the cluster.
+- **Local stand-ins:** kind instead of EKS; LocalStack instead of S3; image processing as a Kubernetes Job started by
+  a script instead of an S3-triggered Lambda.
+- **Demo-grade data tier:** one Postgres, one Kafka broker (RF 1), in-memory LocalStack. No backups.
+
+### Rollback (kind)
+`kubectl -n photo-gallery rollout undo deployment/<name>` returns to the previous ReplicaSet; or redeploy an older
+image tag with `scripts/kind-up.sh <tag>` (images are tagged by git SHA, never `latest`). Flyway migrations are
+forward-only, so a rollback across a schema change needs a backward-compatible migration (expand/contract).

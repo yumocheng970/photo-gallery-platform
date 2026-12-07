@@ -11,7 +11,7 @@ import java.util.stream.Collectors;
 
 /**
  * Builds S3 notification JSON in the real wire format (as documented by AWS and shown in
- * {@code scripts/events/s3-object-created.template.json}) and parses it with the Lambda runtime's serializer,
+ * {@code src/main/resources/events/s3-object-created.template.json}) and parses it with the Lambda runtime's serializer,
  * exactly as the runtime would before calling the handler. Keys are URL-encoded like real notifications.
  */
 public final class S3Events {

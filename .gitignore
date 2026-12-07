@@ -4,3 +4,6 @@ target/
 .idea/
 .vscode/
 *:Zone.Identifier
+
+# kind: generated secrets and image-tag overlay (never commit)
+deploy/k8s/kind/.generated/

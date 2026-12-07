@@ -2,7 +2,7 @@
 
 A portfolio backend project. Photographers upload photos to private albums. Clients they invite see the finished gallery, and only as watermarked images.
 
-> **Status: Phases 1–4 are complete** (backend, image pipeline, Kafka events + outbox + notification worker, Spring Cloud Gateway + scripted end-to-end demo), verified locally with Docker Compose and Testcontainers. Kubernetes is not built yet. Nothing runs on AWS. The target design is described in [`CLAUDE.md`](CLAUDE.md) and [`docs/spec.md`](docs/spec.md). This README only describes what works today.
+> **Status: Phases 1–5 are complete** (backend, image pipeline, Kafka events + outbox + notification worker, Spring Cloud Gateway + scripted end-to-end demo, Docker images + local Kubernetes on kind with a measured rollout test), verified locally. Nothing runs on AWS: the stack is **local Kubernetes / AWS-compatible integration** (LocalStack S3, Lambda handler run locally), not EKS. The target design is described in [`CLAUDE.md`](CLAUDE.md) and [`docs/spec.md`](docs/spec.md); evidence is in [`docs/mvp-evidence.md`](docs/mvp-evidence.md).
 
 ## What works today
 

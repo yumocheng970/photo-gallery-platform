@@ -1,0 +1,8 @@
+# Application workloads, environment-independent. An overlay supplies the namespace, the app-config ConfigMap,
+# the app-secrets Secret and the image tags (see deploy/k8s/kind/apps).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - gallery-service.yaml
+  - gateway.yaml
+  - notification-worker.yaml

@@ -1,0 +1,12 @@
+# Demo-grade infrastructure for kind ONLY: single-instance Postgres, single-broker Kafka (no replication) and
+# LocalStack S3 (in-memory: objects are lost when its Pod restarts). Not a production data tier.
+# The ConfigMaps pg-init, kafka-topics and localstack-init are created by scripts/kind-up.sh from the same scripts
+# Docker Compose uses (deploy/postgres, deploy/kafka, deploy/localstack), so there is one copy of each.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: photo-gallery
+resources:
+  - namespace.yaml
+  - postgres.yaml
+  - kafka.yaml
+  - localstack.yaml

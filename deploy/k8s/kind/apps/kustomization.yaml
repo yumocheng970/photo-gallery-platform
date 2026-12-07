@@ -1,0 +1,27 @@
+# kind overlay for the application workloads. scripts/kind-up.sh applies a generated overlay on top of this one
+# (deploy/k8s/kind/.generated/) that pins every image to the tag that was built and loaded into kind.
+# app-secrets is created by kind-up.sh from a generated, git-ignored env file, never from a committed file.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: photo-gallery
+resources:
+  - ../../base
+configMapGenerator:
+  - name: app-config
+    options:
+      disableNameSuffixHash: false   # a config change gets a new name, so the Deployments roll automatically
+    literals:
+      # In-cluster Service DNS names. localhost inside a Pod is the Pod itself, never the host or another Pod.
+      - KAFKA_BOOTSTRAP_SERVERS=kafka:9092
+      - DB_URL=jdbc:postgresql://postgres:5432/gallery
+      - NOTIFICATION_DB_URL=jdbc:postgresql://postgres:5432/notifications
+      - S3_BUCKET=photo-gallery-local
+      - S3_ENDPOINT=http://localstack:4566
+      # Presigned URLs are used by the client on the HOST, which reaches LocalStack through kind's port mapping
+      # (127.0.0.1:4566 -> NodePort 30566). SigV4 signs the Host header, so the URL must name the host the client
+      # actually sends.
+      - S3_PRESIGN_ENDPOINT=http://localhost:4566
+      - S3_PATH_STYLE=true
+      - S3_EMULATOR_ACCESS_KEY=test   # LocalStack dummy credentials, not real AWS keys
+      - S3_EMULATOR_SECRET_KEY=test
+      - AWS_REGION=us-east-1

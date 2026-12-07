@@ -1,0 +1,6 @@
+# Build context = repo root, but the images only need the built jars. Exclude everything else (especially .env).
+*
+!gallery-service/target/gallery-service-0.1.0-SNAPSHOT.jar
+!gateway/target/gateway-0.1.0-SNAPSHOT.jar
+!notification-worker/target/notification-worker-0.1.0-SNAPSHOT.jar
+!image-lambda/target/image-lambda-0.1.0-SNAPSHOT.jar

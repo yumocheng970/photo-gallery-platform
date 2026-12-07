@@ -1,0 +1,119 @@
+# Single combined broker+controller (KRaft) for the kind demo. NO replication: topics use RF 1, so losing this
+# Pod's volume loses events. Same image/version as Docker Compose and the Testcontainers tests.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: kafka
+  labels: &labels
+    app.kubernetes.io/name: kafka
+    app.kubernetes.io/part-of: photo-gallery
+spec:
+  serviceName: kafka
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: kafka
+  template:
+    metadata:
+      labels: *labels
+    spec:
+      # Required: a Service named "kafka" would otherwise inject KAFKA_PORT, KAFKA_SERVICE_HOST, ... into the Pod,
+      # and this image turns every KAFKA_* variable into a broker setting.
+      enableServiceLinks: false
+      securityContext:
+        fsGroup: 1000     # the image runs as uid 1000 (appuser); make the volume writable for it
+      containers:
+        - name: kafka
+          image: apache/kafka:3.9.2
+          ports:
+            - {name: kafka, containerPort: 9092}
+          env:
+            - {name: CLUSTER_ID, value: "4L6g3nShT-eMCtK--X86sw"}
+            - {name: KAFKA_NODE_ID, value: "1"}
+            - {name: KAFKA_PROCESS_ROLES, value: "broker,controller"}
+            - {name: KAFKA_CONTROLLER_QUORUM_VOTERS, value: "1@localhost:9093"}   # the controller is this process
+            - {name: KAFKA_LISTENERS, value: "PLAINTEXT://:9092,CONTROLLER://:9093"}
+            # Every client is inside the cluster and reaches the broker as kafka:9092 (the Service below), so that
+            # is the one address the broker advertises. Nothing is exposed outside the cluster.
+            - {name: KAFKA_ADVERTISED_LISTENERS, value: "PLAINTEXT://kafka:9092"}
+            - {name: KAFKA_LISTENER_SECURITY_PROTOCOL_MAP, value: "PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT"}
+            - {name: KAFKA_INTER_BROKER_LISTENER_NAME, value: PLAINTEXT}
+            - {name: KAFKA_CONTROLLER_LISTENER_NAMES, value: CONTROLLER}
+            - {name: KAFKA_LOG_DIRS, value: /var/lib/kafka/data/logs}
+            - {name: KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR, value: "1"}
+            - {name: KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR, value: "1"}
+            - {name: KAFKA_TRANSACTION_STATE_LOG_MIN_ISR, value: "1"}
+            - {name: KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS, value: "0"}
+            - {name: KAFKA_AUTO_CREATE_TOPICS_ENABLE, value: "false"}
+            - {name: KAFKA_HEAP_OPTS, value: "-Xms256m -Xmx512m"}
+          resources:
+            requests: {cpu: 250m, memory: 640Mi}
+            limits: {memory: 1Gi}
+          readinessProbe:
+            tcpSocket: {port: kafka}
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket: {port: kafka}
+            initialDelaySeconds: 60
+            periodSeconds: 15
+          volumeMounts:
+            - {name: data, mountPath: /var/lib/kafka/data}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests: {storage: 2Gi}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kafka
+  labels:
+    app.kubernetes.io/name: kafka
+    app.kubernetes.io/part-of: photo-gallery
+spec:
+  selector:
+    app.kubernetes.io/name: kafka
+  ports:
+    - {name: kafka, port: 9092, targetPort: kafka}
+---
+# One-shot topic creation (3 partitions, RF 1, plus a .DLT per topic). Idempotent; waits for the broker first.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: kafka-init
+  labels:
+    app.kubernetes.io/name: kafka-init
+    app.kubernetes.io/part-of: photo-gallery
+spec:
+  backoffLimit: 3
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: kafka-init
+    spec:
+      enableServiceLinks: false
+      restartPolicy: OnFailure
+      containers:
+        - name: create-topics
+          image: apache/kafka:3.9.2
+          command:
+            - /bin/bash
+            - -c
+            - |
+              for i in $(seq 1 60); do
+                /opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server kafka:9092 >/dev/null 2>&1 && break
+                echo "waiting for kafka:9092 ($i)"; sleep 3
+              done
+              exec /bin/bash /scripts/create-topics.sh kafka:9092
+          resources:
+            requests: {cpu: 100m, memory: 256Mi}
+            limits: {memory: 512Mi}
+          volumeMounts:
+            - {name: scripts, mountPath: /scripts, readOnly: true}
+      volumes:
+        - name: scripts
+          configMap:
+            name: kafka-topics
