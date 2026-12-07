@@ -155,7 +155,8 @@ for pair in "$GOOD $GOOD_UPLOAD" "$BAD $BAD_UPLOAD"; do
   read -r pid uid <<< "$pair"
   key="originals/$ALBUM/$pid/$uid/source"
   $PROCESS_CMD "$key" > "$WORK/lambda.log" 2>&1 || { cat "$WORK/lambda.log" >&2; fail "processing $key"; }
-  grep -oE '"event":"(photo\.processed|photo\.rejected)"|"reason":"[A-Z_]+"|"topic":"[a-z.]+"' "$WORK/lambda.log" \
+  # With PROCESS_CMD=":" (real S3 trigger) there is no local log; grep finding nothing must not end the demo.
+  { grep -oE '"event":"(photo\.processed|photo\.rejected)"|"reason":"[A-Z_]+"|"topic":"[a-z.]+"' "$WORK/lambda.log" || true; } \
     | tr '\n' ' ' | sed 's/^/   lambda: /'; echo
 done
 
