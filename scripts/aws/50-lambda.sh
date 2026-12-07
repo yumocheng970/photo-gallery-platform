@@ -67,7 +67,7 @@ SUBNETS="$(private_subnets "$VPC_ID")"
 say "function $FN (java21, x86_64, 1536 MB, 60 s, private subnets $SUBNETS)"
 $LIVE && sleep 10   # IAM role propagation before Lambda validates it
 run aws lambda create-function --function-name "$FN" --runtime java21 --architectures x86_64 \
-  --handler com.photogallery.imagelambda.handler.S3ObjectCreatedHandler::handleRequest \
+  --handler com.photogallery.imagelambda.handler.S3ObjectCreatedStreamHandler::handleRequest \
   --role "arn:aws:iam::$ACCOUNT_ID:role/$ROLE" --zip-file "fileb://$JAR" \
   --memory-size 1536 --timeout 60 \
   --vpc-config "SubnetIds=$SUBNETS,SecurityGroupIds=$LAMBDA_SG" \
