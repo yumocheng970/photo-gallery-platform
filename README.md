@@ -3,12 +3,20 @@
 A portfolio backend project. Photographers upload photos to private albums. Clients they invite see the finished
 gallery, and only as watermarked images.
 
-> **Status: MVP complete (Phases 1–5 + CI for Phase 6), verified locally; CI passes on GitHub Actions.** Backend, image pipeline, Kafka events
-> with a transactional outbox, notification worker, Spring Cloud Gateway, Docker images, and a local Kubernetes
-> (kind) deployment with a measured rollout test. **Nothing runs on AWS.** This is **local Kubernetes /
-> AWS-compatible integration** (LocalStack S3; the Lambda handler runs as a local JVM / Kubernetes Job), not EKS
-> and not an S3-triggered AWS Lambda. Target design: [`CLAUDE.md`](CLAUDE.md), [`docs/spec.md`](docs/spec.md).
-> Every claim below is backed by a run recorded in [`docs/mvp-evidence.md`](docs/mvp-evidence.md).
+> **Status: MVP complete (Phases 1–5 + CI for Phase 6), plus a one-time AWS demonstration (Phase 7-lite).**
+> Backend, image pipeline, Kafka events with a transactional outbox, notification worker, Spring Cloud Gateway,
+> Docker images, and a local Kubernetes (kind) deployment with a measured rollout test.
+> - **Automated (CI):** GitHub Actions runs `mvn verify`, builds the images and renders the manifests. It does
+>   **not** push images or deploy anything; there is no CD.
+> - **Manual, one time (AWS):** on 2026-12-07 the stack was deployed by hand with `scripts/aws/` to **EKS 1.37**,
+>   with **real S3** and an **S3-triggered Java 21 AWS Lambda** publishing to Kafka (Strimzi) on the cluster. The
+>   end-to-end demo and a rollout test passed, and everything was torn down the same day (verified clean). Nothing
+>   runs on AWS now. Evidence: [`docs/aws-evidence.md`](docs/aws-evidence.md).
+> - **Day-to-day setup:** local only: kind or Docker Compose, LocalStack instead of S3, and the Lambda handler run
+>   as a local JVM / Kubernetes Job.
+>
+> Target design: [`CLAUDE.md`](CLAUDE.md), [`docs/spec.md`](docs/spec.md). Local claims are backed by runs recorded
+> in [`docs/mvp-evidence.md`](docs/mvp-evidence.md).
 
 ## Architecture
 
@@ -35,6 +43,11 @@ the photo under the album row lock, and when the album is finalized and every ph
 `READY` and writes `album.ready` to an outbox table **in the same transaction**. A relay publishes the outbox to
 Kafka, and notification-worker logs one notification per album.
 
+The diagram shows the local setup. In the one-time AWS run, S3 was real AWS S3, the trigger was the bucket's
+`ObjectCreated` notification (filtered to `originals/`) invoking the Lambda, and the Lambda (in the cluster's private
+subnets) reached Kafka through a Strimzi NodePort listener with TLS + SCRAM + ACLs. See
+[`docs/aws-evidence.md`](docs/aws-evidence.md).
+
 ## What works
 
 - **Auth and authorization:** demo login with JWTs; `PHOTOGRAPHER` owns albums, `CLIENT` sees only albums it was
@@ -58,7 +71,7 @@ Kafka, and notification-worker logs one notification per album.
   `maxUnavailable: 0`, PDBs, `preStop` + graceful shutdown; Postgres and Kafka StatefulSets; generated Secrets.
 - **Measured rollout test:** rolling restarts under ~320–440 req/s of load: **0 failed requests with the preStop
   hook, 3 (gallery-service) and 278 (gateway) without it** (one run each, single-node kind; see the evidence doc).
-- **Tests:** 138 unit + 80 integration tests (Testcontainers: real PostgreSQL, Kafka, LocalStack), including
+- **Tests:** 151 unit + 82 integration tests (Testcontainers: real PostgreSQL, Kafka, LocalStack), including
   duplicate/out-of-order events, a finalize-vs-consumer race, DLT failure modes, and outbox redelivery.
 
 ## Run it
@@ -115,8 +128,19 @@ Verified on GitHub Actions ([run 47725159315](https://github.com/yumocheng970/ph
 real PostgreSQL, Kafka and LocalStack containers on the runner); **4 Docker images built** (gallery-service, gateway,
 notification-worker, image-lambda; not pushed); **Kubernetes manifests rendered successfully** with `kubectl kustomize`.
 
-AWS: **not deployed.** [`docs/aws-phase7-plan.md`](docs/aws-phase7-plan.md) holds the prepared plan, resource list,
-costs and teardown. The `scripts/aws/` scripts run in dry-run mode by default and have never been run against AWS.
+CI does not deploy. There is no CD workflow and no cloud credentials in the repository.
+
+### AWS demonstration (manual, one time; torn down)
+
+`scripts/aws/00…99` deploy and remove the stack. They print commands without contacting AWS unless
+`CONFIRM_AWS=yes` is set, and they were run by hand **once**, on 2026-12-07, with explicit approval:
+EKS 1.37 (2 × m7i-flex.large), real S3, an S3-triggered Java 21 Lambda, Strimzi Kafka, in-cluster Postgres.
+Results: `DEMO PASSED`; rolling restart of gallery-service with **0 failed requests out of 2,309** during the 42 s
+rollout (1 timeout outside the rollout window in the whole run); Lambda cold start 2.4–3.1 s; then teardown with
+`TEARDOWN COMPLETE` and `VERIFIED CLEAN`. Estimated cost about $0.50, paid from Free plan credits. The run found
+two bugs that local tests had missed, both fixed. Details: [`docs/aws-evidence.md`](docs/aws-evidence.md); plan and
+costs: [`docs/aws-phase7-plan.md`](docs/aws-phase7-plan.md).
+
 Interview notes: [`docs/interview-summary.md`](docs/interview-summary.md).
 
 ## API
@@ -138,12 +162,12 @@ Album states: `DRAFT → FINALIZING → READY`. Photo states: `PENDING_UPLOAD �
 
 ## Known limitations (honest list)
 
-- **Not deployed to AWS.** S3 is LocalStack 4.14.0 (signature validation on); the Lambda handler has never run on
-  AWS Lambda, so the S3 trigger, Lambda retries, memory sizing and cold start are unverified. The Lambda → Kafka
-  design (Strimzi NodePort listener with TLS + SCRAM + ACLs) was rehearsed on kind only; IRSA was tested only
-  against a fake STS.
-- **Single-node kind, demo-grade data tier:** one Postgres, one Kafka broker (replication factor 1), in-memory
-  LocalStack. `replicas: 2` shows rolling updates, not node-failure tolerance. The rollout numbers are one run each
+- **AWS was a one-time demonstration, not an environment.** It ran for a few hours and was torn down; there is no
+  CD. On AWS, Lambda's async retries and its SQS on-failure destination never ran (no transient failure happened),
+  only small images were processed, and there was no sustained load. Day-to-day S3 is LocalStack 4.14.0
+  (signature validation on).
+- **Demo-grade data tier** (single-node kind locally; the same shape on EKS): one Postgres, one Kafka broker
+  (replication factor 1, ephemeral on EKS), in-memory LocalStack. `replicas: 2` shows rolling updates, not node-failure tolerance. The rollout numbers are one run each
   on one laptop, not a zero-downtime guarantee.
 - **Spring Boot 3.5.x is past open-source support** (3.5.16 is the final OSS 3.x release); the spec pins Boot 3.x.
 - **Blocking retries per partition.** A DB outage longer than the retry budget (~15 s) dead-letters valid events;
@@ -165,5 +189,8 @@ Album states: `DRAFT → FINALIZING → READY`. Photo states: `PENDING_UPLOAD �
 > and used a transactional outbox for album-ready events, verified by 80 Testcontainers integration tests.
 > Containerized 4 services and deployed them to local Kubernetes (kind) with probes, PDBs and graceful shutdown;
 > a measured rolling-restart test went from 278 failed requests to 0 by adding a preStop drain.
+> Demonstrated the full path once on AWS (EKS, S3-triggered Java 21 Lambda in a VPC publishing to Strimzi Kafka
+> over TLS/SCRAM, IRSA), including a rolling restart with 0 failed requests, then tore it down and verified no
+> resources were left; the run exposed and fixed a Lambda runtime deserialization bug that local tests had missed.
 
-Say "S3-compatible (LocalStack)" and "local Kubernetes (kind)" until the AWS demonstration exists.
+Say "deployed once to AWS EKS for a demonstration" rather than "runs on AWS", and "CI" rather than "CI/CD".

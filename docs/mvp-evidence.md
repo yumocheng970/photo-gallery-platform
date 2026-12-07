@@ -465,6 +465,9 @@ setup-java v6.3.0, upload-artifact v7.0.2), concurrency group cancels superseded
 
 ## Phase 7 preparation (local and offline only) (2026-12-06) — NO AWS RESOURCES, NO AWS ACCOUNT ACCESS
 
+> Later: the AWS run happened on 2026-12-07; see [`aws-evidence.md`](aws-evidence.md). This section records the
+> offline preparation as it was.
+
 Details, resource list, costs and gates: [`docs/aws-phase7-plan.md`](aws-phase7-plan.md). Everything below ran on
 this laptop or in the kind cluster. The `aws` and `eksctl` CLIs are not even installed here.
 

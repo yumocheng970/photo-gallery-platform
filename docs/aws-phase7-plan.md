@@ -1,6 +1,9 @@
-# Phase 7-lite: one-time AWS demonstration — deployment plan (NOT EXECUTED)
+# Phase 7-lite: one-time AWS demonstration — deployment plan
 
-Status: **local preparation done; no AWS resource has been created, and no AWS account has been accessed.**
+> **Executed once on 2026-12-07 and torn down the same day.** Results: [`aws-evidence.md`](aws-evidence.md). The text
+> below is the plan as written before the run; the status line that follows is from that time.
+
+Status (before the run): **local preparation done; no AWS resource has been created, and no AWS account has been accessed.**
 Everything AWS-facing is scripted under `scripts/aws/` and runs in **dry-run mode by default**, printing commands
 without contacting AWS. Running anything for real needs `CONFIRM_AWS=yes` **and** the developer's explicit approval of
 the resource list and costs below. Prices were checked on 2026-12-06 (sources at the end) and must be re-checked on

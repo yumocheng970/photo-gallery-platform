@@ -1,11 +1,12 @@
 # Interview summary: what was actually built and verified
 
 Three categories are kept strictly apart:
-- **Implemented + tested**: code exists, covered by `./mvnw verify` (138 unit + 80 integration tests,
+- **Implemented + tested**: code exists, covered by `./mvnw verify` (151 unit + 82 integration tests,
   Testcontainers with real PostgreSQL 16, Kafka 3.9.2, LocalStack 4.14.0).
 - **Validated locally only**: ran end to end on Docker Compose or local Kubernetes (kind), measured on a laptop.
-- **Not verified**: anything on AWS (S3, Lambda, EKS). Prepared, never run against AWS (dry-run scripts):
-  `docs/aws-phase7-plan.md`.
+- **Demonstrated once on AWS (manual, torn down the same day)**: EKS 1.37, real S3, S3-triggered Java 21 Lambda →
+  Strimzi Kafka → gallery-service → outbox → notification; `DEMO PASSED`, a rollout test, verified teardown.
+  Evidence: `docs/aws-evidence.md`. CI builds and tests only; there is no CD.
 
 ## 30-second pitch
 A photo-delivery backend. Photographers upload straight to S3 through presigned URLs. An image handler resizes and
@@ -22,7 +23,8 @@ Kubernetes with a measured rolling-restart test.
   PUT/GET, `HeadObject` verification, album/photo state machines, Kafka consumer, outbox relay.
 - **image-lambda** (Java 21 Lambda handler): magic-byte format detection, size/pixel limits before decoding,
   EXIF orientation, two watermarked JPEGs, publishes through a `ProcessedEventPublisher` interface.
-  *Local only:* runs as a plain JVM or Kubernetes Job; never on AWS Lambda.
+  Locally a plain JVM or Kubernetes Job; on AWS (once) a real S3-triggered Lambda, entry point
+  `S3ObjectCreatedStreamHandler`.
 - **notification-worker**: its own database; one notification per album even with redelivery.
 - **Storage**: S3 API on LocalStack (*not real S3*), prefixes `originals/` (owner only) and `processed/`.
 
@@ -88,7 +90,8 @@ cluster, so I would not call it a zero-downtime guarantee. For a busier service 
 requests and tune the sleep to the endpoint propagation time."
 
 ## Honest gaps
-- Nothing on AWS yet. Say "S3-compatible storage (LocalStack)" and "local Kubernetes (kind)".
+- AWS was one manual demonstration of a few hours, not an environment, and there is no CD. Say "deployed once to
+  EKS for a demonstration". Lambda's async retries / on-failure destination never ran on AWS; no sustained load.
 - CI passes on GitHub Actions (138 unit + 80 IT, 4 images, manifests render); it builds images but does not
   push or deploy them.
 - Single Kafka broker (RF 1); demo-grade data tier; no reconciliation job; processing failure after finalize leaves
@@ -103,7 +106,7 @@ requests and tune the sleep to the endpoint propagation time."
   photos. Serializing per album is simple and correct, and contention is per album only.
 - **What if the DLT is down?** The offset is not committed; the record is retried after the backoff, and nothing is
   lost.
-- **How does Lambda reach Kafka on EKS?** Prepared and rehearsed on kind, not run on AWS: a Strimzi NodePort
+- **How does Lambda reach Kafka on EKS?** Rehearsed on kind, then verified in the AWS run: a Strimzi NodePort
   listener with TLS + SCRAM + per-topic ACLs, advertising a node InternalIP, with security groups that allow only
   the Lambda's SG; S3 through a gateway endpoint, so no NAT. The rehearsal found that Strimzi's certificate had no
   IP SANs, so hostname verification failed; I added the node IPs via `alternativeNames`/`advertisedHost` instead of
@@ -112,3 +115,8 @@ requests and tune the sleep to the endpoint propagation time."
   otherwise the default credential chain cannot use the web identity token; (2) real S3 answers 403, not 404, for
   a missing key without `s3:ListBucket`; (3) after a broker restart wiped the ephemeral ACLs, Spring Kafka stopped
   the listener for good while the pod stayed Ready, so I set `auth-exception-retry-interval` and test for it.
+- **What did the real AWS run find?** The typed `RequestHandler<S3Event, Void>` failed on the real Java 21 runtime
+  before my code ran: the runtime's built-in serializer hit an AWS SDK v1 class that isn't on the classpath. No
+  local test uses that serializer. I switched to a `RequestStreamHandler` that parses the three fields I need with
+  Jackson, with tests that it maps events exactly like the typed handler. Lesson: some integration points only show
+  up on the real platform, so a short real-cloud run is worth it even with good local tests.
