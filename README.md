@@ -108,8 +108,10 @@ The `demo` profile creates `alice`, `bob` (photographers) and `carol`, `dave` (c
 
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs `./mvnw -B verify` (the required gate), builds the
 four images tagged with the commit SHA (not pushed anywhere), and renders the Kubernetes manifests. Actions are
-pinned to commit SHAs; the workflow has read-only permissions and no secrets. The same steps were run locally from a
-clean clone; the workflow itself has not run on GitHub yet because the repository has no remote.
+pinned to commit SHAs; the workflow has read-only permissions and no secrets. It passes actionlint 1.7.12, and the same
+steps were run locally from a clean clone; the workflow itself has not run on GitHub yet (the repository has no remote).
+
+AWS: [`docs/aws-phase7-plan.md`](docs/aws-phase7-plan.md) is a plan only. Interview notes: [`docs/interview-summary.md`](docs/interview-summary.md).
 
 ## API
 

@@ -1,0 +1,107 @@
+# Interview summary: what was actually built and verified
+
+Three categories are kept strictly apart:
+- **Implemented + tested**: code exists, covered by `./mvnw verify` (138 unit + 80 integration tests,
+  Testcontainers with real PostgreSQL 16, Kafka 3.9.2, LocalStack 4.14.0).
+- **Validated locally only**: ran end to end on Docker Compose or local Kubernetes (kind), measured on a laptop.
+- **Not verified**: anything on AWS (S3, Lambda, EKS) and GitHub Actions on GitHub. Plan only:
+  `docs/aws-phase7-plan.md`.
+
+## 30-second pitch
+A photo-delivery backend. Photographers upload straight to S3 through presigned URLs. An image handler resizes and
+watermarks each original and publishes `photo.processed` to Kafka. `gallery-service` consumes the event
+idempotently and updates PostgreSQL. When an album is finalized and every photo is processed, it marks the album
+READY and writes `album.ready` to a transactional outbox. A notification worker consumes that once per album.
+Five services in Java 21 / Spring Boot 3.5 behind Spring Cloud Gateway, containerized and deployed on local
+Kubernetes with a measured rolling-restart test.
+
+## Architecture (implemented + tested; validated locally)
+- **gateway** (Spring Cloud Gateway): the only entry point; request IDs, connect/response timeouts (503/504),
+  per-IP login rate limit. It does *not* validate JWTs: gallery-service authorizes every request itself.
+- **gallery-service**: REST + JWT, per-album authorization (other people's albums return 404), presigned
+  PUT/GET, `HeadObject` verification, album/photo state machines, Kafka consumer, outbox relay.
+- **image-lambda** (Java 21 Lambda handler): magic-byte format detection, size/pixel limits before decoding,
+  EXIF orientation, two watermarked JPEGs, publishes through a `ProcessedEventPublisher` interface.
+  *Local only:* runs as a plain JVM or Kubernetes Job; never on AWS Lambda.
+- **notification-worker**: its own database; one notification per album even with redelivery.
+- **Storage**: S3 API on LocalStack (*not real S3*), prefixes `originals/` (owner only) and `processed/`.
+
+## Kafka reliability (implemented + tested)
+- **Producers**: `acks=all`, idempotence on, the Lambda blocks on the broker ack before reporting success; stable
+  event IDs from `photoId + uploadId + eventType`, so a retried send carries the same ID.
+- **Consumer**: at-least-once; offsets committed per record only after the DB transaction commits (`ack-mode
+  record`, auto-commit off). Duplicates are expected and harmless.
+- **Idempotency**: `INSERT … ON CONFLICT (event_id) DO NOTHING` and check the row count. A unique-violation is never
+  caught inside a transaction, because Postgres aborts the whole transaction on any error.
+- **Ordering**: key = albumId, 3 partitions, so one album's events stay ordered. Out-of-order or stale events
+  (wrong uploadId, terminal photo) are discarded or logged as conflicts; states never regress.
+- **Errors**: `DefaultErrorHandler` with exponential backoff (4 retries); malformed events skip retries. Exhausted
+  or malformed records go to `<topic>.DLT`. The original offset is committed only after the DLT write is acked; if
+  that write fails, the record stays and is retried. `replay-dlt.sh` re-publishes DLT records, which is safe
+  because consumers are idempotent. Tested: retry recovery, exhaustion → DLT, DLT outage → no offset commit.
+- **Outbox**: READY and the `album.ready` row commit in one transaction. The relay claims rows with a lease
+  (`UPDATE … WHERE id IN (SELECT … FOR UPDATE SKIP LOCKED)`), sends with no transaction open, and marks the row
+  published after the ack. This is at-least-once; downstream dedupes.
+
+## PostgreSQL transactions (implemented + tested)
+- **Album row lock first** (`SELECT … FOR UPDATE`) in every transaction that adds photos, changes photo state or
+  decides READY. Fixed lock order album → photo → dedupe/outbox prevents deadlocks.
+- **No network calls under a lock**: `HeadObject` runs before the transaction, then the state is re-checked under
+  the lock.
+- **Race test**: finalize runs concurrently with the last `photo.processed` event, 20 iterations per run. Exactly
+  one side decides READY, exactly one outbox row is written, and both code paths were exercised.
+- Fault injection: a Postgres trigger raises SQLSTATE 40001 to test retries (the attempt counter is a sequence,
+  because `nextval` survives a rollback).
+- Flyway migrations, Hibernate `validate`, DTOs separate from entities, RFC 7807 error JSON.
+
+## Docker (validated locally)
+- One multi-stage Dockerfile for the Spring services, built from the jar Maven already tested; Spring Boot layer
+  extraction for cache reuse; pinned Temurin 21 JRE; non-root uid 10001; exec-form entrypoint, so the JVM receives
+  SIGTERM.
+- `-XX:MaxRAMPercentage=60`: heap sized from the container limit, leaving room for metaspace, threads and direct
+  buffers; `ExitOnOutOfMemoryError` lets Kubernetes restart the pod.
+- `.dockerignore` is an allow-list of the four jars, so `.env` can never enter a build context.
+
+## Kubernetes (validated locally on kind, single node)
+- gallery-service ×2, gateway ×2, notification-worker ×1; Postgres and Kafka StatefulSets with PVCs.
+- RollingUpdate `maxUnavailable: 0, maxSurge: 1`, PDBs, startup/readiness/liveness probes. Liveness does not check
+  the DB, so a DB outage does not restart every pod.
+- `preStop` sleep 5 s + Spring graceful shutdown + 45 s grace period. Seen in a log: consumers leave the group →
+  Tomcat drains → connection pool closes.
+- Restricted security context (non-root, read-only root filesystem, no capabilities, seccomp).
+- `enableServiceLinks: false`, because a Service named `kafka` injects `KAFKA_PORT`, which the Kafka image reads as
+  broker config.
+- Generated Secrets, never committed or printed. Service DNS names everywhere: `localhost` inside a Pod is the Pod
+  itself.
+
+## Measured rollout results (kind, one run each, 4 client threads, ~320–440 req/s)
+
+| Restarted | preStop | Requests | Failed | Cause of failures |
+|---|---|---|---|---|
+| gallery-service | 5 s | 18,480 | 0 | — |
+| gallery-service | none | 16,852 | 3 | gateway reused keep-alive connections the stopping Tomcat closed (500); one connect timeout (503) |
+| gateway | 5 s | 15,292 | 0 | — |
+| gateway | none | 18,530 | 278 | kube-proxy still routed new connections to the stopping pod (~11 s of resets) |
+
+What to say: "On my setup the preStop drain removed every failure I measured. It is one run on a single-node
+cluster, so I would not call it a zero-downtime guarantee. For a busier service I'd add retries for idempotent
+requests and tune the sleep to the endpoint propagation time."
+
+## Honest gaps
+- Nothing on AWS yet. Say "S3-compatible storage (LocalStack)" and "local Kubernetes (kind)".
+- The CI workflow passed actionlint and was run step by step from a clean clone, but has not run on GitHub.
+- Single Kafka broker (RF 1); demo-grade data tier; no reconciliation job; processing failure after finalize leaves
+  the album FINALIZING; the rate limit is per gateway instance.
+
+## Likely questions (short answers)
+- **Why the outbox instead of publishing after commit?** A crash between commit and send loses the event, and
+  sending before commit can publish an event for a transaction that then rolls back. The outbox makes the event
+  part of the same commit.
+- **Exactly-once?** No. At-least-once delivery plus idempotent consumers gives an effectively-once state change.
+- **Why lock the album row and not use optimistic locking?** The READY decision depends on an aggregate over all
+  photos. Serializing per album is simple and correct, and contention is per album only.
+- **What if the DLT is down?** The offset is not committed; the record is retried after the backoff, and nothing is
+  lost.
+- **How does Lambda reach Kafka on EKS?** Planned, not done: a private Strimzi NodePort listener with TLS + SCRAM,
+  advertising node InternalIPs, with security groups that allow only the Lambda's SG; S3 through a gateway
+  endpoint, so no NAT.
