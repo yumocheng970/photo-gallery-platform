@@ -25,7 +25,7 @@ day. Region: `us-east-1`. Every resource is tagged `project=photo-gallery`.
 | **Finding 2: without `auth-exception-retry-interval`, Spring Kafka permanently stops a listener container after an authorization error, while the pod stays Ready.** This happened after a broker restart: ephemeral KRaft metadata (SCRAM users, ACLs) is wiped until the Strimzi operators re-create it | `spring.kafka.listener.auth-exception-retry-interval: 10s` (gallery-service, notification-worker) | `KafkaPipelineIT` / `NotificationWorkerIT` assert it on every container. Kind: broker pod deleted, Ready after 28 s; the gallery-service pods logged 82 and 68 auth exceptions, 0 "stopping container", 0 restarts; the demo passed again 208 s after the delete |
 | Kind Strimzi rehearsal: the apps use SCRAM on the internal listener; the image-lambda Job uses **SASL_SSL to `<node IP>:32100`** with the cluster CA, hostname verification on, and ACLs enforced | `scripts/kind-strimzi-up.sh` / `kind-strimzi-down.sh`, `scripts/kind-process.sh` | `scripts/kind-demo.sh` → DEMO PASSED (several runs, last 2026-12-06 after all changes) |
 | EKS overlay: real S3 (no endpoint, virtual-hosted style), IRSA ServiceAccount, ephemeral Postgres, no LocalStack, Strimzi component, topology spread for gallery-service and gateway | `deploy/k8s/eks/` | rendered by `scripts/aws/40-k8s.sh` (dry run). `kubectl apply --dry-run=server` on the kind API accepted all 23 objects. The Postgres StatefulSet was checked under another name, because kind's existing one has an immutable PVC template |
-| eksctl ClusterConfig (NAT disabled, 2 AZs, OIDC, IRSA role, 2 × t3.medium, 20 GiB gp3, IMDSv1 off, pod IMDS blocked, logging off, tags) | `deploy/aws/cluster.yaml.tpl` | rendered config validated against **eksctl 0.225.0's own JSON schema** (`eksctl utils schema`): 0 errors, and a deliberate typo is rejected. `eksctl --dry-run` was not usable offline: it calls STS first |
+| eksctl ClusterConfig (NAT disabled, 2 AZs, OIDC, IRSA role, 2 × m7i-flex.large (was t3.medium until 2026-12-07), 20 GiB gp3, IMDSv1 off, pod IMDS blocked, logging off, tags) | `deploy/aws/cluster.yaml.tpl` | rendered config validated against **eksctl 0.225.0's own JSON schema** (`eksctl utils schema`): 0 errors, and a deliberate typo is rejected. `eksctl --dry-run` was not usable offline: it calls STS first |
 | IAM policies, Lambda trust policy, S3 notification | `deploy/aws/iam/`, `deploy/aws/s3/` | JSON parses after substitution |
 | Deploy, connectivity, trigger, demo, teardown and verify scripts | `scripts/aws/00…99` | `scripts/aws/dry-run-all.sh` runs every step without errors; `bash -n`; shellcheck clean |
 | `rollout-test.sh` takes `KUBE_CONTEXT` / `SECRETS_FILE` / `APPLY_DIR`; `demo.sh` labels step 5 correctly when an S3 event does the processing (`PROCESS_CMD=:`) and no longer uses a racy `grep -q` under pipefail | `scripts/` | kind demo passed; kind rollout test ran with the defaults |
@@ -91,11 +91,18 @@ VPC 192.168.0.0/16 (eksctl), 2 AZs, NAT gateway DISABLED
 
 ---
 
-## 3. Capacity check (2 × t3.medium)
+## 3. Capacity check (2 × m7i-flex.large)
 
-t3.medium = 2 vCPU, 4 GiB; VPC CNI max pods = 17 per node. Allocatable after the EKS AMI reservations is about
-**3.3 GiB and 1.93 vCPU per node**, ≈ 6.6 GiB / 3.86 vCPU / 34 pods for two nodes (confirm with
-`kubectl describe node` after creation).
+**Node type changed on 2026-12-07 from t3.medium to m7i-flex.large.** The Gate 2 read-only checks found three things:
+- the account is on the AWS **Free plan**, and t3.medium is not free-tier eligible, so it may be refused (unconfirmed);
+- m7i-flex.large **is** eligible (`aws ec2 describe-instance-types --filters Name=free-tier-eligible,Values=true`);
+- the account's On-Demand standard vCPU quota is **5**, which rules out a 3rd node. The extra memory has to come
+  from bigger nodes instead.
+
+m7i-flex.large = 2 vCPU, 8 GiB; VPC CNI max pods = 29 per node (3 ENIs × (10 − 1) + 2). After the EKS AMI
+reservations (kube-reserved 255 Mi + 11 Mi × 29 = 574 Mi, eviction 100 Mi, CPU ≈ 70 m), allocatable is about
+**7.0 GiB and 1.93 vCPU per node**, ≈ 14 GiB / 3.86 vCPU / 58 pods for two nodes (confirm with
+`kubectl describe node` after creation). For comparison, t3.medium allowed ≈ 3.3 GiB and 17 pods per node.
 
 | Pod (count) | Memory request (limit) | CPU request | Working set measured on kind, 2026-12-06 |
 |---|---|---|---|
@@ -109,28 +116,30 @@ t3.medium = 2 vCPU, 4 GiB; VPC CNI max pods = 17 per node. Allocatable after the
 | CoreDNS (2), aws-node + kube-proxy (DaemonSets ×2) | 2 × 70 Mi + ~ 2 × 50 Mi | ≈ 450 m | — |
 | **Sum** | **≈ 4.0 GiB** | **≈ 2.2 vCPU** | ≈ 3.1 GiB (pods above, excl. system) |
 | + rollout surge (one extra gallery-service) | +512 Mi | +250 m | |
-| **Peak during a rollout** | **≈ 4.5 of 6.6 GiB (68 %)** | **≈ 2.45 of 3.86 vCPU (63 %)** | **16 of 34 pods** |
+| **Peak during a rollout** | **≈ 4.5 of 14 GiB (32 %)** | **≈ 2.45 of 3.86 vCPU (63 %)** | **16 of 58 pods** |
 
-Verdict: the plan **fits with ~30 % memory headroom on requests**, and the measured working sets (≈ 3.1 GiB +
-≈ 0.45 GiB for a surge pod) are below the requests. Limits sum to ≈ 6.1 GiB including the surge pod, so if every JVM
-grew to its limit at once the nodes would be overcommitted; the requests are sized from measurements to make that
-unlikely, not impossible. The topology spread keeps both gallery-service
-replicas, and both gateway replicas, from landing on one node.
+Verdict: memory **fits with ~68 % headroom on requests**. Even the limits (≈ 6.1 GiB including a surge pod) fit,
+so the nodes are not overcommitted even if every JVM grew to its limit. The whole stack (≈ 4.5 GiB of requests)
+would also fit on **one** node (7.0 GiB), so losing a node degrades the demo rather than stopping it. The topology
+spread keeps both gallery-service replicas, and both gateway replicas, from landing on one node.
 
-**CPU is the real risk.** t3 baseline is 20 % per vCPU. In unlimited mode, sustained load is billed as surplus
-credits at $0.05/vCPU-h. On the 4-core laptop, single-node kind with Strimzi was already under pressure. The
+**CPU is the remaining risk:** 63 % of allocatable CPU is requested at peak. m7i-flex has no T3-style credit
+billing, so unlike t3 there is no surplus-credit charge. AWS describes flex instances as reaching full CPU most
+of the time rather than sustaining it; that is not measured here. On the 4-core laptop, single-node kind with Strimzi was already under pressure. The
 latest kind rollout test (Strimzi mode, 4 threads) had 0 failed requests out of 9,215 and p99 147 ms. But 4
 in-flight requests stalled together for ~60 s, while the Strimzi operator failed a liveness probe and the host was
 using 835 MiB of swap. I attribute this to laptop resource pressure; it is not proven. On EKS, watch for the same
 thing.
 
 ### Fallback (decide on observed symptoms)
-1. `Pending` with `Insufficient memory`, or OOMKilled: `eksctl scale nodegroup --cluster photo-gallery --name ng-t3-medium --nodes 3`
-   (+$0.0416 + $0.005 IPv4 ≈ **+$0.047/h**). The new node's IP is not in the Kafka SANs, but that doesn't matter:
-   the Lambda only dials node A.
-2. CPU-starved start-up: add a `t3.large` nodegroup ($0.0832/h each), drain the t3.medium group, then delete it.
-3. No extra cost: gateway `replicas: 1` during bring-up.
-4. Lambda → Kafka cannot be made to work in the session: use the documented bridge Lambda → SQS → small EKS consumer
+1. **No 3rd node and no node-group swap:** the 5-vCPU quota allows only 4 vCPU in use (2 nodes), and swapping
+   node groups would briefly need 8. A quota increase (Service Quotas, free) is a separate request that can take
+   time, and I have not checked whether the Free plan grants it. The node group is pinned at `maxSize: 2`.
+2. Memory pressure is unlikely (see above). If pods are OOMKilled, raise that Deployment's limit; the nodes have room.
+3. CPU-starved start-up (no extra cost): gateway `replicas: 1` during bring-up, and start the Deployments one by one.
+4. Free plan refuses m7i-flex.large or EKS: stop, run the teardown (section 7), and decide separately (Paid plan
+   upgrade = developer decision only).
+5. Lambda → Kafka cannot be made to work in the session: use the documented bridge Lambda → SQS → small EKS consumer
    → Kafka via `ProcessedEventPublisher` (**needs separate approval**).
 
 ---
@@ -143,7 +152,7 @@ thing.
 | 2 | S3 bucket | `photo-gallery-demo-<account>-us-east-1`, Block Public Access, SSE-S3, owner-enforced, 2-day expiry lifecycle (safety net) | 10-base |
 | 3 | EKS cluster (standard support) + OIDC provider | `photo-gallery`, API endpoint public **only to MY_IP_CIDR** + private | 20-cluster |
 | 4 | VPC, 2 public + 2 private subnets, IGW, route tables | eksctl CloudFormation, **no NAT gateway** | 20-cluster |
-| 5 | Managed node group | `ng-t3-medium`: 2 × t3.medium, 20 GiB gp3 each, public IPv4 each | 20-cluster |
+| 5 | Managed node group | `ng-m7i-flex-large`: 2 × m7i-flex.large, 20 GiB gp3 each, public IPv4 each | 20-cluster |
 | 6 | IAM roles from eksctl | cluster role, node role, IRSA role `photo-gallery-gallery-service` | 20-cluster |
 | 7 | S3 gateway VPC endpoint | all route tables | 30-network |
 | 8 | Security group + 2 ingress rules | `photo-gallery-image-lambda`; rules on the cluster SG (32100-32101 from the Lambda SG, 30080 from MY_IP) | 30-network |
@@ -159,18 +168,17 @@ interface endpoints, Elastic IPs, Container Insights, control-plane logs.
 
 ---
 
-## 5. Cost estimate (us-east-1, on-demand, rates checked 2026-12-06)
+## 5. Cost estimate (us-east-1, on-demand; m7i-flex.large price from the AWS Pricing API on 2026-12-07)
 
 | Item | Quantity | Rate | $/hour |
 |---|---|---|---|
 | EKS control plane (standard support) | 1 | $0.10/h | 0.100 |
-| EC2 t3.medium | 2 | $0.0416/h | 0.083 |
+| EC2 m7i-flex.large | 2 | $0.0958/h | 0.192 |
 | Public IPv4 (node addresses) | 2 | $0.005/h | 0.010 |
 | EBS gp3 node root volumes | 2 × 20 GiB | $0.08/GB-month | 0.004 |
-| T3 unlimited surplus CPU credits | 0 – 3.2 surplus vCPU | $0.05/vCPU-h | 0.00 – 0.16 |
 | NAT gateway / load balancers | none | — | 0 |
 | S3 gateway endpoint, security groups, IAM, CloudFormation | — | free | 0 |
-| **Hourly running cost** | | | **≈ $0.20 – $0.36** |
+| **Hourly running cost** | | | **≈ $0.31** |
 
 Usage-based, whole session (expected < $0.25 in total):
 - Lambda: ~100 invocations × ~5 s × 1.5 GB ≈ 750 GB-s ≈ $0.013 (likely inside the free tier). Hyperplane ENIs are free.
@@ -181,7 +189,9 @@ Usage-based, whole session (expected < $0.25 in total):
 - Internet egress (presigned GETs, kubectl, image pulls of Strimzi/Postgres are inbound = free): ≪ 1 GB, free tier.
 
 **Session estimate:** ~20 min cluster creation + ~3–4 h of work + ~30–45 min teardown (waiting for Lambda ENIs)
-≈ 5 h → **≈ $1.00 – $1.80**, plus < $0.25 usage. **A forgotten cluster costs ≈ $4.80 – $8.60 per day.** That is why
+≈ 5 h → **≈ $1.55**, plus < $0.25 usage. Worst case for a slow 8-hour session: ≈ $2.45 + usage, still under the
+$5 budget. All of it is paid from the Free plan credits ($120 at Gate 2). **A forgotten cluster costs ≈ $7.30 per
+day.** That is why
 the budget alarm, the teardown script and the verify script are mandatory.
 
 ---
@@ -256,7 +266,8 @@ Order matters; each step tolerates already-deleted resources and re-discovers ID
 
 ## Sources (checked 2026-12-06)
 - EKS pricing (standard $0.10/h, extended $0.60/h): https://aws.amazon.com/eks/pricing/
-- EC2 on-demand (t3.medium $0.0416/h, t3.large $0.0832/h; CPU credits $0.05/vCPU-h): https://aws.amazon.com/ec2/pricing/on-demand/
+- EC2 on-demand (m7i-flex.large $0.0958/h via the AWS Pricing API, 2026-12-07; t3.medium $0.0416/h for comparison): https://aws.amazon.com/ec2/pricing/on-demand/
+- EC2 Free Tier eligible types for accounts created after 2025-07-15 (incl. m7i-flex.large): https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-free-tier-usage.html
 - T3 unlimited mode: https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/burstable-performance-instances-unlimited-mode-concepts.html
 - Public IPv4 $0.005/h: https://aws.amazon.com/blogs/aws/new-aws-public-ipv4-address-charge-public-ip-insights/
 - EBS gp3 $0.08/GB-month: https://aws.amazon.com/ebs/pricing/

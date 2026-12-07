@@ -35,11 +35,13 @@ ${GALLERY_POLICY_INDENTED}
         project: photo-gallery
 
 managedNodeGroups:
-  - name: ng-t3-medium
-    instanceType: t3.medium          # COST: $$0.0416/h each; capacity table in docs/aws-phase7-plan.md
+  - name: ng-m7i-flex-large
+    instanceType: m7i-flex.large     # COST: $$0.0958/h each (2 vCPU, 8 GiB). Free-tier-ELIGIBLE type (t3.medium is
+                                     # not, and may be refused on the AWS Free plan); "flex" type: no T3-style surplus
+                                     # CPU-credit charges. Capacity table in docs/aws-phase7-plan.md
     desiredCapacity: 2
     minSize: 2
-    maxSize: 3                       # fallback: eksctl scale nodegroup --nodes 3
+    maxSize: 2                       # account quota: 5 On-Demand standard vCPUs, so a 3rd 2-vCPU node cannot launch
     volumeSize: 20                   # COST: GiB gp3 per node (do not keep a larger default)
     volumeType: gp3
     privateNetworking: false         # public subnets + public IPv4 (COST: $$0.005/h each); no NAT needed

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Step 2 (CREATES, the main hourly cost): EKS cluster + 2x t3.medium managed nodes + OIDC + IRSA role, via eksctl.
+# Step 2 (CREATES, the main hourly cost): EKS cluster + 2x m7i-flex.large managed nodes + OIDC + IRSA role, via eksctl.
 # Takes ~15-20 minutes. NAT gateway disabled; control-plane logging off.
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 banner
