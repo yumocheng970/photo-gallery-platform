@@ -240,7 +240,17 @@ memory, init duration), and record everything in `docs/aws-evidence.md`.
 
 ## 7. Teardown checklist (implemented in `90-teardown.sh`, verified by `99-verify-teardown.sh`)
 
-Order matters; each step tolerates already-deleted resources and re-discovers IDs by name or tag.
+Order matters. Hardened on 2026-12-07; behaviour is covered by `scripts/aws/test-teardown.sh` (12 scenarios, 56
+checks, simulated AWS, no API calls; also run in CI):
+- refuses to start unless the credentials' account equals `AWS_ACCOUNT_ID` in `config.env` (and the saved state);
+- deletes only resources with this deployment's names **and** ownership tags (`project=photo-gallery`, or
+  `alpha.eksctl.io/cluster-name` for eksctl stacks); untagged or foreign resources are reported, never deleted;
+- never aborts early; "not found" counts as done, so it can be re-run after any partial failure;
+- after `eksctl delete cluster` (even if it fails, e.g. when EKS creation never finished), deletes any remaining
+  `eksctl-photo-gallery-*` stack directly: dependent stacks first, the cluster stack last, waiting and retrying once;
+  `DELETE_FAILED` resources and their reasons are listed with safe recovery steps;
+- ends with a read-only residual check and prints `TEARDOWN COMPLETE` (exit 0) only if no step failed and nothing
+  billable remains; a failed lookup counts as "still there". `99-verify-teardown.sh` uses the same check (exit 1 if not clean).
 1. [ ] Bucket notification removed (no new invocations), then the Lambda function, its log group and the SQS queue.
 2. [ ] Strimzi CRs deleted; `LoadBalancer` Services listed and deleted (none expected); namespace deleted.
 3. [ ] Ingress rule referencing the Lambda SG revoked; **wait until the Lambda's hyperplane ENIs are gone** (up to

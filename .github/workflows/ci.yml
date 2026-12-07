@@ -62,4 +62,5 @@ jobs:
         run: |
           for f in scripts/aws/*.sh; do bash -n "$f"; done
           scripts/aws/dry-run-all.sh > /dev/null
-          echo "AWS dry-run OK"
+          scripts/aws/test-teardown.sh
+          echo "AWS dry-run and simulated teardown tests OK"

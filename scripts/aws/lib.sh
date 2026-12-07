@@ -125,3 +125,56 @@ node_ips() {   # node_ips InternalIP|ExternalIP  -> space separated
   query "10.0.1.10 10.0.2.20" kubectl --context "$KCTX" get nodes \
     -o jsonpath="{range .items[*]}{.status.addresses[?(@.type==\"$1\")].address}{\" \"}{end}"
 }
+
+# residual_check: READ-ONLY. Lists everything of THIS deployment that still exists, split into billable (or
+# deletion-blocking) and free leftovers. Sets RESIDUAL_BILLABLE and RESIDUAL_FREE (counts). Used by 90-teardown.sh
+# (which must not report success while anything remains) and 99-verify-teardown.sh.
+# A query that FAILS (no permission, throttling) counts as billable-unknown: never assume "gone" on an error.
+residual_check() {
+  local account="$1" bucket="$2"
+  RESIDUAL_BILLABLE=0; RESIDUAL_FREE=0
+  _res() {  # _res billable|free <label> <cmd...>
+    local kind="$1" label="$2" out; shift 2
+    if ! $LIVE; then query "" "$@" >/dev/null; return; fi
+    if ! out="$("$@" 2>&1)"; then
+      echo "  ?? $label: query failed: $(head -c 200 <<< "$out")"; RESIDUAL_BILLABLE=$((RESIDUAL_BILLABLE + 1)); return
+    fi
+    out="$(tr -s '[:space:]' ' ' <<< "$out" | sed 's/^ //; s/ $//')"
+    [[ -z "$out" || "$out" == None ]] && return
+    if [[ "$kind" == billable ]]; then echo "  !! $label: $out"; RESIDUAL_BILLABLE=$((RESIDUAL_BILLABLE + 1))
+    else echo "  -- $label (free): $out"; RESIDUAL_FREE=$((RESIDUAL_FREE + 1)); fi
+  }
+  _res billable "EKS cluster $CLUSTER" aws eks list-clusters --query "clusters[?@=='$CLUSTER']" --output text
+  _res billable "CloudFormation stacks eksctl-$CLUSTER-* not deleted" aws cloudformation list-stacks \
+    --query "StackSummaries[?starts_with(StackName,'eksctl-$CLUSTER-') && StackStatus!='DELETE_COMPLETE'].[StackName,StackStatus]" --output text
+  _res billable "EC2 instances of cluster $CLUSTER" aws ec2 describe-instances \
+    --filters "Name=tag:eks:cluster-name,Values=$CLUSTER" Name=instance-state-name,Values=pending,running,stopping,stopped,shutting-down \
+    --query 'Reservations[].Instances[].InstanceId' --output text
+  _res billable "EBS volumes of cluster $CLUSTER" aws ec2 describe-volumes \
+    --filters "Name=tag-key,Values=kubernetes.io/cluster/$CLUSTER" --query 'Volumes[].VolumeId' --output text
+  _res billable "load balancers of cluster $CLUSTER" aws resourcegroupstaggingapi get-resources \
+    --resource-type-filters elasticloadbalancing:loadbalancer --tag-filters "Key=kubernetes.io/cluster/$CLUSTER" \
+    --query 'ResourceTagMappingList[].ResourceARN' --output text
+  _res billable "NAT gateways / Elastic IPs of cluster $CLUSTER" aws resourcegroupstaggingapi get-resources \
+    --resource-type-filters ec2:natgateway ec2:elastic-ip --tag-filters "Key=alpha.eksctl.io/cluster-name,Values=$CLUSTER" \
+    --query 'ResourceTagMappingList[].ResourceARN' --output text
+  _res billable "VPC endpoints tagged project=photo-gallery" aws ec2 describe-vpc-endpoints \
+    --filters Name=tag:project,Values=photo-gallery Name=vpc-endpoint-state,Values=pendingAcceptance,pending,available,deleting,failed \
+    --query 'VpcEndpoints[].VpcEndpointId' --output text
+  _res billable "Lambda function photo-gallery-image-lambda" aws lambda list-functions \
+    --query "Functions[?FunctionName=='photo-gallery-image-lambda'].FunctionName" --output text
+  _res billable "S3 bucket $bucket" aws s3api list-buckets --query "Buckets[?Name=='$bucket'].Name" --output text
+  _res billable "ECR repositories photo-gallery/*" aws ecr describe-repositories \
+    --query "repositories[?starts_with(repositoryName,'photo-gallery/')].repositoryName" --output text
+  _res billable "CloudWatch log group /aws/lambda/photo-gallery-image-lambda" aws logs describe-log-groups \
+    --log-group-name-prefix /aws/lambda/photo-gallery-image-lambda --query 'logGroups[].logGroupName' --output text
+  _res free "SQS queue photo-gallery-image-lambda-failures" aws sqs list-queues \
+    --queue-name-prefix photo-gallery-image-lambda-failures --query 'QueueUrls' --output text
+  _res free "security group photo-gallery-image-lambda" aws ec2 describe-security-groups \
+    --filters Name=group-name,Values=photo-gallery-image-lambda --query 'SecurityGroups[].GroupId' --output text
+  _res free "IAM roles photo-gallery-*" aws iam list-roles \
+    --query "Roles[?starts_with(RoleName,'photo-gallery-')].RoleName" --output text
+  _res free "EKS OIDC providers in $AWS_REGION (any cluster; the account had none before)" aws iam \
+    list-open-id-connect-providers --query "OpenIDConnectProviderList[?contains(Arn,'oidc.eks.$AWS_REGION.')].Arn" --output text
+  echo "  residual: $RESIDUAL_BILLABLE billable/blocking, $RESIDUAL_FREE free (account $account, region $AWS_REGION)"
+}

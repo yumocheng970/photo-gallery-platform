@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
-# Read-only check that nothing billable is left. Every section should print nothing (or "None").
+# Read-only check that nothing billable is left. Part 1 lists account-wide resources of the relevant types (every
+# section should print nothing or "None"); part 2 is the same residual check 90-teardown.sh uses. Exit 1 if anything of
+# this deployment remains (or a check failed), 0 only if part 2 is clean.
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 banner
 load_state
-ACCOUNT_ID="${ACCOUNT_ID:-$(account_id)}"
-BUCKET="${BUCKET:-$(bucket_name "$ACCOUNT_ID")}"
+ACCOUNT_ID="${AWS_ACCOUNT_ID:-${ACCOUNT_ID:-$(account_id)}}"
+BUCKET="$(bucket_name "$ACCOUNT_ID")"
 check() { local what="$1"; shift; echo "-- $what"; query "" "$@" 2>&1 || true; }
 
 check "EKS clusters" aws eks list-clusters --query clusters --output text
@@ -32,4 +34,11 @@ check "IAM roles photo-gallery-*" aws iam list-roles --query "Roles[?starts_with
 check "OIDC providers (eksctl's should be gone)" aws iam list-open-id-connect-providers --output text
 check "anything else tagged project=photo-gallery in $AWS_REGION" aws resourcegroupstaggingapi get-resources \
   --tag-filters Key=project,Values=photo-gallery --query 'ResourceTagMappingList[].ResourceARN' --output text
+echo
+echo "== residual check for this deployment"
+residual_check "$ACCOUNT_ID" "$BUCKET"
 echo "Also check other regions if any command ran with a different AWS_REGION, and Billing > Bills the next day."
+$LIVE || exit 0
+if ((RESIDUAL_BILLABLE == 0 && RESIDUAL_FREE == 0)); then echo "VERIFIED CLEAN"; exit 0; fi
+if ((RESIDUAL_BILLABLE == 0)); then echo "NO BILLABLE LEFTOVERS (free leftovers listed above)"; exit 0; fi
+echo "NOT CLEAN: billable or blocking resources remain (see !! / ?? lines)"; exit 1
