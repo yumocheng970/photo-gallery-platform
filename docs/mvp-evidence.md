@@ -432,7 +432,7 @@ during the run to leave memory for Testcontainers).
 image tag with `scripts/kind-up.sh <tag>` (images are tagged by git SHA, never `latest`). Flyway migrations are
 forward-only, so a rollback across a schema change needs a backward-compatible migration (expand/contract).
 
-## Phase 6 (MVP portion): CI (2026-12-06) — PREPARED, NOT YET RUN ON GITHUB
+## Phase 6 (MVP portion): CI (2026-12-06/07) — COMPLETE, VERIFIED ON GITHUB ACTIONS
 
 ### What was built
 `.github/workflows/ci.yml`, one job on `ubuntu-24.04` (push to main/master, pull requests, manual):
@@ -447,10 +447,18 @@ setup-java v6.3.0, upload-artifact v7.0.2), concurrency group cancels superseded
 
 ### What was verified, and what was not
 - YAML parses (SnakeYAML).
-- The workflow's commands were run locally **from a clean `git clone` of commit d9332ee** (so nothing untracked or
+- The workflow's commands were run locally **from a clean `git clone` of commit d9332ee** (renamed `30f8fbe` by the later attribution-only history rewrite; same tree) (so nothing untracked or
   git-ignored could help): `./mvnw -B -ntp verify` → 138 unit + 80 IT, BUILD SUCCESS (1 min 59 s; the earlier
   13 min 42 s run in the working tree was the same suite, wall time on this WSL2 machine varies a lot);
   `build-images.sh d9332eedfb25` → 4 images; kustomize render OK.
-- **Not verified:** the workflow on GitHub Actions itself (the repository has no remote). The action input names
-  (`distribution`, `java-version`, `cache`) are the documented ones, but the first real run is the proof.
+- actionlint 1.7.12: no findings; every input used exists in the pinned actions' `action.yml`.
+- **GitHub Actions run** (https://github.com/yumocheng970/photo-gallery-platform/actions/runs/47725159315), triggered by the first push of `main` (commit `371ce72`) to the private repository,
+  2026-12-07 00:51–00:55 UTC, job `verify-and-build` on ubuntu-24.04: **conclusion success**.
+  - `mvn verify (required gate)`: **138 unit + 80 integration tests, 0 failures, 0 errors, 0 skipped**, BUILD SUCCESS,
+    3 min 40 s (per module: common-events 12, gallery-service 22 unit + 62 IT, image-lambda 104 unit + 8 IT,
+    notification-worker 2 IT, gateway 8 IT). Integration tests ran against real PostgreSQL, Kafka and LocalStack
+    containers started by Testcontainers on the runner.
+  - `Build container images (not pushed)`: **4 images built**, `photo-gallery/{gallery-service,gateway,notification-worker,image-lambda}:371ce7281e3e`.
+  - `Render Kubernetes manifests`: **kustomize render OK** for `deploy/k8s/kind/infra` and `deploy/k8s/kind/apps`.
+  - `Upload test reports`: skipped (runs only on failure).
 - Deferred (outside the MVP): pushing versioned images to a registry, a gated deployment workflow, GitHub OIDC.

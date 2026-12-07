@@ -4,7 +4,7 @@ Three categories are kept strictly apart:
 - **Implemented + tested**: code exists, covered by `./mvnw verify` (138 unit + 80 integration tests,
   Testcontainers with real PostgreSQL 16, Kafka 3.9.2, LocalStack 4.14.0).
 - **Validated locally only**: ran end to end on Docker Compose or local Kubernetes (kind), measured on a laptop.
-- **Not verified**: anything on AWS (S3, Lambda, EKS) and GitHub Actions on GitHub. Plan only:
+- **Not verified**: anything on AWS (S3, Lambda, EKS). Plan only:
   `docs/aws-phase7-plan.md`.
 
 ## 30-second pitch
@@ -89,7 +89,8 @@ requests and tune the sleep to the endpoint propagation time."
 
 ## Honest gaps
 - Nothing on AWS yet. Say "S3-compatible storage (LocalStack)" and "local Kubernetes (kind)".
-- The CI workflow passed actionlint and was run step by step from a clean clone, but has not run on GitHub.
+- CI passes on GitHub Actions (138 unit + 80 IT, 4 images, manifests render); it builds images but does not
+  push or deploy them.
 - Single Kafka broker (RF 1); demo-grade data tier; no reconciliation job; processing failure after finalize leaves
   the album FINALIZING; the rate limit is per gateway instance.
 

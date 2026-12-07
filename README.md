@@ -3,7 +3,7 @@
 A portfolio backend project. Photographers upload photos to private albums. Clients they invite see the finished
 gallery, and only as watermarked images.
 
-> **Status: MVP complete (Phases 1–5 + CI for Phase 6), verified locally.** Backend, image pipeline, Kafka events
+> **Status: MVP complete (Phases 1–5 + CI for Phase 6), verified locally; CI passes on GitHub Actions.** Backend, image pipeline, Kafka events
 > with a transactional outbox, notification worker, Spring Cloud Gateway, Docker images, and a local Kubernetes
 > (kind) deployment with a measured rollout test. **Nothing runs on AWS.** This is **local Kubernetes /
 > AWS-compatible integration** (LocalStack S3; the Lambda handler runs as a local JVM / Kubernetes Job), not EKS
@@ -108,8 +108,12 @@ The `demo` profile creates `alice`, `bob` (photographers) and `carol`, `dave` (c
 
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs `./mvnw -B verify` (the required gate), builds the
 four images tagged with the commit SHA (not pushed anywhere), and renders the Kubernetes manifests. Actions are
-pinned to commit SHAs; the workflow has read-only permissions and no secrets. It passes actionlint 1.7.12, and the same
-steps were run locally from a clean clone; the workflow itself has not run on GitHub yet (the repository has no remote).
+pinned to commit SHAs; the workflow has read-only permissions and no secrets. It passes actionlint 1.7.12.
+
+Verified on GitHub Actions ([run 47725159315](https://github.com/yumocheng970/photo-gallery-platform/actions/runs/47725159315), commit `371ce72`, 2026-12-07, ubuntu-24.04, ~4 min): **success**.
+`mvn verify` ran **138 unit + 80 integration tests with 0 failures, 0 errors, 0 skipped** (integration tests against
+real PostgreSQL, Kafka and LocalStack containers on the runner); **4 Docker images built** (gallery-service, gateway,
+notification-worker, image-lambda; not pushed); **Kubernetes manifests rendered successfully** with `kubectl kustomize`.
 
 AWS: [`docs/aws-phase7-plan.md`](docs/aws-phase7-plan.md) is a plan only. Interview notes: [`docs/interview-summary.md`](docs/interview-summary.md).
 
