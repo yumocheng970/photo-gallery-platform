@@ -64,3 +64,8 @@ jobs:
           scripts/aws/dry-run-all.sh > /dev/null
           scripts/aws/test-teardown.sh
           echo "AWS dry-run and simulated teardown tests OK"
+      - name: Check CD workflow and scripts (offline, no credentials)
+        run: |
+          for f in scripts/cd/*.sh; do bash -n "$f"; done
+          scripts/cd/check-workflow-policy.sh
+          scripts/cd/test-eks-api-access.sh

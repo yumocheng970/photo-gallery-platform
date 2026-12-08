@@ -21,6 +21,9 @@ vpc:
     privateAccess: true              # nodes talk to the API server inside the VPC
   publicAccessCIDRs: ["${MY_IP_CIDR}"]   # Kubernetes API reachable from the developer's IP only
 
+accessConfig:
+  authenticationMode: API_AND_CONFIG_MAP   # EKS access entries (CD role, scripts/aws/45-cd-access.sh) + eksctl's node mapping
+
 iam:
   withOIDC: true                     # IRSA
   serviceAccounts:

@@ -1,0 +1,156 @@
+# CD to the demo EKS cluster. MANUAL ONLY: started with "Run workflow" (workflow_dispatch) on main, and the deploy
+# job waits for an approval in the GitHub Environment "aws-demo" (required reviewers). Never runs on push.
+#
+# What it does: checks that CI passed for this exact commit; builds the three service images from that commit;
+# after approval, gets short-lived AWS credentials through GitHub OIDC (no stored keys), pushes the images to ECR
+# tagged with the full commit SHA, and rolls the Deployments to that tag on an EKS cluster that already runs the
+# stack (scripts/aws/00…80 provision it; CD never creates infrastructure and never sees application secrets).
+# scripts/cd/deploy.sh verifies the rollout and rolls back on failure. The Lambda is not deployed here (it is not a
+# Pod; scripts/aws/50-lambda.sh). Setup and approval steps: docs/cd.md.
+name: cd
+
+on:
+  workflow_dispatch:
+    inputs:
+      api_access:
+        description: >-
+          How this runner reaches the EKS API. already-allowed: the endpoint already accepts the runner.
+          temporary-runner-ip: add the runner's IP to publicAccessCidrs for this run and remove it afterwards
+          (needs CD_ENDPOINT_ACCESS=yes in the role, adds minutes).
+        type: choice
+        options: [already-allowed, temporary-runner-ip]
+        default: already-allowed
+
+permissions: {}
+
+concurrency:
+  group: cd-aws-demo
+  cancel-in-progress: false   # never cancel a deploy half-way; a second run waits
+
+jobs:
+  gate:
+    name: CI passed for this commit
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    steps:
+      - name: Require a successful ci run for ${{ github.sha }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+        run: |
+          n="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$SHA&status=success&per_page=1" --jq '.total_count')"
+          if [[ "$n" -lt 1 ]]; then
+            echo "::error::No successful 'ci' run for $SHA. CD deploys only commits that passed mvn verify in CI."
+            exit 1
+          fi
+          echo "ci passed for $SHA"
+
+  deploy:
+    name: Build, push to ECR, deploy to EKS
+    needs: gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    # Required reviewers on this Environment = the manual approval. The job (and its AWS credentials) does not
+    # start before someone approves. The IAM role trusts only this repository + this Environment.
+    environment: aws-demo
+    permissions:
+      contents: read
+      id-token: write   # GitHub OIDC token for sts:AssumeRoleWithWebIdentity
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      EKS_CLUSTER: ${{ vars.EKS_CLUSTER }}
+      TAG: ${{ github.sha }}
+      REGISTRY: ${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.${{ vars.AWS_REGION }}.amazonaws.com
+      KUBECTL_VERSION: v1.37.3
+      KUBECTL_SHA256: 9a1b55af2795b25dd288dbef62387db9b5530087ab918d28c6ad067f2e3cb07c
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check Environment configuration
+        env:
+          ROLE: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          ACCOUNT: ${{ secrets.AWS_ACCOUNT_ID }}
+        run: |
+          missing=()
+          for v in ROLE ACCOUNT AWS_REGION EKS_CLUSTER; do [[ -n "${!v}" ]] || missing+=("$v"); done
+          if ((${#missing[@]})); then
+            echo "::error::Environment 'aws-demo' is missing: ${missing[*]}. Needed: secrets AWS_DEPLOY_ROLE_ARN + AWS_ACCOUNT_ID (secrets so they are masked in public logs), variables AWS_REGION + EKS_CLUSTER. See docs/cd.md."
+            exit 1
+          fi
+
+      # Build first, with no AWS credentials in the job yet.
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+      - name: Build jars (tests already passed in CI for this commit)
+        run: ./mvnw -B -ntp -DskipTests package
+      - name: Build images tagged with the commit SHA
+        run: scripts/build-images.sh "$TAG"
+
+      - name: Install kubectl ${{ env.KUBECTL_VERSION }} (checksum pinned)
+        run: |
+          curl -fsSLo "$RUNNER_TEMP/kubectl" "https://dl.k8s.io/release/$KUBECTL_VERSION/bin/linux/amd64/kubectl"
+          echo "$KUBECTL_SHA256  $RUNNER_TEMP/kubectl" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/bin"
+          install -m 0755 "$RUNNER_TEMP/kubectl" "$RUNNER_TEMP/bin/kubectl"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: AWS credentials via OIDC (short-lived, no stored keys)
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          role-session-name: gh-cd-${{ github.run_id }}-${{ github.run_attempt }}
+          role-duration-seconds: 3600
+          role-skip-session-tagging: true
+          aws-region: ${{ vars.AWS_REGION }}
+          allowed-account-ids: ${{ secrets.AWS_ACCOUNT_ID }}
+          mask-aws-account-id: true   # the logs of a public repository are public (the account ID is also a secret, so masked from step 1)
+
+      - name: Push images to ECR (skips a tag that is already there; repositories are IMMUTABLE)
+        run: |
+          aws ecr get-login-password | docker login --username AWS --password-stdin "$REGISTRY" > /dev/null
+          for m in gallery-service gateway notification-worker; do
+            if ! aws ecr describe-repositories --repository-names "photo-gallery/$m" > /dev/null 2>&1; then
+              echo "::error::ECR repository photo-gallery/$m does not exist (or is not visible to the deploy role). Provision with scripts/aws/10-base.sh."
+              exit 1
+            fi
+            if aws ecr describe-images --repository-name "photo-gallery/$m" --image-ids "imageTag=$TAG" > /dev/null 2>&1; then
+              echo "photo-gallery/$m:$TAG already in ECR; not pushing again"
+            else
+              docker tag "photo-gallery/$m:$TAG" "$REGISTRY/photo-gallery/$m:$TAG"
+              docker push -q "$REGISTRY/photo-gallery/$m:$TAG"
+            fi
+          done
+
+      - name: Allow this runner on the EKS API endpoint (temporary)
+        if: inputs.api_access == 'temporary-runner-ip'
+        run: scripts/cd/eks-api-access.sh add
+
+      - name: Kubeconfig for the cluster
+        run: |
+          aws eks update-kubeconfig --name "$EKS_CLUSTER" --region "$AWS_REGION" --alias cd > /dev/null
+          kubectl version --client
+
+      - name: Deploy, verify, roll back on failure
+        env:
+          IMAGE_PREFIX: ${{ env.REGISTRY }}/photo-gallery
+          KUBE_CONTEXT: cd
+          SUMMARY_FILE: ${{ github.step_summary }}
+        run: scripts/cd/deploy.sh
+
+      - name: Remove this runner from the EKS API endpoint
+        if: always() && inputs.api_access == 'temporary-runner-ip'
+        run: scripts/cd/eks-api-access.sh remove
+
+      - name: Log out of ECR
+        if: always()
+        run: |
+          docker logout "$REGISTRY" > /dev/null 2>&1 || true
+          rm -f "$HOME/.kube/config"

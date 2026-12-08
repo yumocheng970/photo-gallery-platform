@@ -6,7 +6,8 @@ Three categories are kept strictly apart:
 - **Validated locally only**: ran end to end on Docker Compose or local Kubernetes (kind), measured on a laptop.
 - **Demonstrated once on AWS (manual, torn down the same day)**: EKS 1.37, real S3, S3-triggered Java 21 Lambda →
   Strimzi Kafka → gallery-service → outbox → notification; `DEMO PASSED`, a rollout test, verified teardown.
-  Evidence: `docs/aws-evidence.md`. CI builds and tests only; there is no CD.
+  Evidence: `docs/aws-evidence.md`. CI builds and tests only. A CD workflow (OIDC → ECR → EKS, manual approval,
+  rollback) is implemented and tested locally but has **never run against AWS**: `docs/cd.md`.
 
 ## 30-second pitch
 A photo-delivery backend. Photographers upload straight to S3 through presigned URLs. An image handler resizes and
@@ -90,7 +91,7 @@ cluster, so I would not call it a zero-downtime guarantee. For a busier service 
 requests and tune the sleep to the endpoint propagation time."
 
 ## Honest gaps
-- AWS was one manual demonstration of a few hours, not an environment, and there is no CD. Say "deployed once to
+- AWS was one manual demonstration of a few hours, not an environment, and CD has never deployed. Say "deployed once to
   EKS for a demonstration". Lambda's async retries / on-failure destination never ran on AWS; no sustained load.
 - CI passes on GitHub Actions (138 unit + 80 IT, 4 images, manifests render); it builds images but does not
   push or deploy them.
