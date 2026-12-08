@@ -8,9 +8,10 @@ gallery, and only as watermarked images.
 > Docker images, and a local Kubernetes (kind) deployment with a measured rollout test.
 > - **Automated (CI):** GitHub Actions runs `mvn verify`, builds the images and renders the manifests. It does
 >   **not** push images or deploy anything.
-> - **CD (implemented, validated locally, never run against AWS):** a manual, approval-gated GitHub Actions
->   workflow (OIDC → ECR → EKS, automatic rollback) exists, but it has not deployed anything yet. See
->   [`docs/cd.md`](docs/cd.md).
+> - **CD (manual, approval-gated; verified once on AWS):** a GitHub Actions workflow (OIDC → ECR → EKS, rollout
+>   checks, automatic rollback) that runs only when started by hand and approved. On 2026-12-08 (UTC) one run pushed
+>   the three images to ECR and rolled the EKS Deployments successfully, then everything was torn down. It is not
+>   continuous deployment, and there is no environment to deploy to now. See [`docs/cd.md`](docs/cd.md).
 > - **Manual, one time (AWS):** on 2026-12-07 the stack was deployed by hand with `scripts/aws/` to **EKS 1.37**,
 >   with **real S3** and an **S3-triggered Java 21 AWS Lambda** publishing to Kafka (Strimzi) on the cluster. The
 >   end-to-end demo and a rollout test passed, and everything was torn down the same day (verified clean). Nothing
@@ -133,7 +134,7 @@ notification-worker, image-lambda; not pushed); **Kubernetes manifests rendered 
 
 CI does not deploy, and there are no cloud credentials in the repository.
 
-### CD (GitHub Actions → ECR → EKS): implemented, not yet run
+### CD (GitHub Actions → ECR → EKS): manual, verified once
 
 [`.github/workflows/cd.yml`](.github/workflows/cd.yml) runs **only by hand** (`workflow_dispatch` on `main`) and
 waits for approval in the GitHub Environment `aws-demo`. It gets short-lived AWS credentials through **GitHub OIDC**
@@ -141,9 +142,13 @@ waits for approval in the GitHub Environment `aws-demo`. It gets short-lived AWS
 and rolls the EKS Deployments with rollout checks, readiness verification and **automatic rollback**. Kubernetes
 access is an EKS access entry plus a namespaced RBAC Role.
 
-**Status: validated locally only.** It passes actionlint and a policy check (both in CI), a fake-AWS test of the
-API-endpoint helper, and a deploy/rollback test against kind with the CD RBAC enforced (17/17). **It has never run
-against AWS:** the IAM role, OIDC provider and access entry don't exist yet, and creating them needs your approval.
+**Status: verified once on a temporary EKS cluster (2026-12-08 UTC).** Run 47982870997 assumed the role via OIDC,
+pushed 3 SHA-tagged images to ECR, temporarily allowed the runner's /32 on the EKS API, rolled all 3 Deployments
+(5/5 pods replaced and Ready, readiness `UP`) and removed the /32 again. The first attempt failed at OIDC because
+the repository sends GitHub's immutable-ID token subject; the trust policy was fixed. Locally it also passes
+actionlint and a policy check (both in CI), a fake-AWS test of the API-endpoint helper, and a deploy/rollback test
+against kind with the CD RBAC enforced (17/17); rollback has been exercised on kind only. The AWS resources, the
+deploy role and the GitHub secrets were deleted after the run.
 Design, trade-offs (EKS API networking) and setup steps: [`docs/cd.md`](docs/cd.md).
 
 ### AWS demonstration (manual, one time; torn down)
@@ -178,8 +183,8 @@ Album states: `DRAFT → FINALIZING → READY`. Photo states: `PENDING_UPLOAD �
 
 ## Known limitations (honest list)
 
-- **AWS was a one-time demonstration, not an environment.** It ran for a few hours and was torn down; the CD
-  workflow has never deployed. On AWS, Lambda's async retries and its SQS on-failure destination never ran (no transient failure happened),
+- **AWS was a temporary demonstration, not an environment.** Two short sessions (the manual Phase 7-lite deploy,
+  and one CD verification run), each torn down the same day. CD ran successfully once; it has no target now. On AWS, Lambda's async retries and its SQS on-failure destination never ran (no transient failure happened),
   only small images were processed, and there was no sustained load. Day-to-day S3 is LocalStack 4.14.0
   (signature validation on).
 - **Demo-grade data tier** (single-node kind locally; the same shape on EKS): one Postgres, one Kafka broker
@@ -209,5 +214,6 @@ Album states: `DRAFT → FINALIZING → READY`. Photo states: `PENDING_UPLOAD �
 > over TLS/SCRAM, IRSA), including a rolling restart with 0 failed requests, then tore it down and verified no
 > resources were left; the run exposed and fixed a Lambda runtime deserialization bug that local tests had missed.
 
-Say "deployed once to AWS EKS for a demonstration" rather than "runs on AWS". Until a real CD run exists, say
-"CI, plus a CD workflow designed and tested locally", not "CI/CD pipeline deploying to EKS".
+Say "deployed to AWS EKS for a demonstration" rather than "runs on AWS". For CD, say "a manual, approval-gated
+GitHub Actions deploy (OIDC → ECR → EKS) verified once on a temporary cluster", not "CI/CD pipeline continuously
+deploying to EKS".

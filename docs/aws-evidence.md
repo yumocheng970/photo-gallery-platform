@@ -1,8 +1,9 @@
 # Phase 7-lite: AWS demonstration evidence (2026-12-07)
 
 A **one-time, manual** deployment to AWS, run once with the developer's explicit approval and torn down the same
-day. It is not a running environment, and there is **no automated deployment (CD)**: GitHub Actions only builds and
-tests (see the README). The plan, resource list, cost estimate and gates are in
+day. It is not a running environment, and this deployment was **not** done by CD: GitHub Actions only built and tested at the time.
+A later, separate session (2026-12-08 UTC) verified the manual, approval-gated CD workflow once on a fresh temporary
+cluster; that evidence is in [`cd.md`](cd.md#verified-on-aws-2026-12-08-utc). The plan, resource list, cost estimate and gates are in
 [`aws-phase7-plan.md`](aws-phase7-plan.md). The scripts are the ones in `scripts/aws/` (`00`…`99`).
 
 Account ID, bucket name, IP addresses and credentials are deliberately left out. The raw logs (demo output, Lambda

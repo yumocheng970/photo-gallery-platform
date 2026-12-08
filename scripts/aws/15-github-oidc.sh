@@ -19,6 +19,10 @@ if $LIVE && [[ -n "${AWS_ACCOUNT_ID:-}" && "$ACCOUNT_ID" != "$AWS_ACCOUNT_ID" ]]
   echo "credentials are for another account than AWS_ACCOUNT_ID in config.env; refusing" >&2; exit 2
 fi
 PROVIDER_ARN="arn:aws:iam::$ACCOUNT_ID:oidc-provider/token.actions.githubusercontent.com"
+# The exact OIDC subject GitHub sends. Classic format by default; repositories that use GitHub's immutable-ID format
+# send repo:<owner>@<owner_id>/<repo>@<repo_id>:environment:<env> instead (seen in the 2026-12-08 run): set GITHUB_SUB.
+GITHUB_SUB="${GITHUB_SUB:-repo:$GITHUB_REPO:environment:$GITHUB_ENVIRONMENT}"
+[[ "$GITHUB_SUB" =~ ^repo:[^:*]+:environment:${GITHUB_ENVIRONMENT}$ ]] || { echo "GITHUB_SUB must be repo:...:environment:$GITHUB_ENVIRONMENT, no wildcards" >&2; exit 2; }
 ENDPOINT_ACCESS="${CD_ENDPOINT_ACCESS:-no}"
 [[ "${1:-}" == --with-endpoint-access ]] && ENDPOINT_ACCESS=yes
 
@@ -35,7 +39,7 @@ fi
 
 say "render policies into $GEN"
 render "$AWS_DIR/iam/github-deploy-trust.json.tpl" "$GEN/github-deploy-trust.json" \
-  ACCOUNT_ID="$ACCOUNT_ID" GITHUB_REPO="$GITHUB_REPO" GITHUB_ENVIRONMENT="$GITHUB_ENVIRONMENT"
+  ACCOUNT_ID="$ACCOUNT_ID" GITHUB_SUB="$GITHUB_SUB"
 render "$AWS_DIR/iam/github-deploy-policy.json.tpl" "$GEN/github-deploy-policy.json" \
   ACCOUNT_ID="$ACCOUNT_ID" AWS_REGION="$AWS_REGION" CLUSTER="$CLUSTER"
 if [[ "$ENDPOINT_ACCESS" == yes ]]; then
@@ -51,7 +55,7 @@ PY
   echo "  includes eks:UpdateClusterConfig + eks:DescribeUpdate on cluster/$CLUSTER (CD_ENDPOINT_ACCESS=yes)"
 fi
 python3 -I -c 'import json,sys; [json.load(open(p)) for p in sys.argv[1:]]' "$GEN/github-deploy-trust.json" "$GEN/github-deploy-policy.json"
-echo "  trust: repo:$GITHUB_REPO:environment:$GITHUB_ENVIRONMENT, audience sts.amazonaws.com"
+echo "  trust: sub=$GITHUB_SUB, ref=refs/heads/main, audience sts.amazonaws.com"
 
 say "GitHub OIDC identity provider"
 if [[ "$(query NONE aws iam list-open-id-connect-providers --query "OpenIDConnectProviderList[?Arn=='$PROVIDER_ARN'].Arn" --output text)" =~ ^(NONE|None|)$ ]]; then
