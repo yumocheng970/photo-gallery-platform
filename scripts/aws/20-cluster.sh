@@ -11,7 +11,8 @@ say "render deploy/aws/.generated/cluster.yaml"
 render "$AWS_DIR/iam/gallery-service-policy.json.tpl" "$GEN/gallery-service-policy.json" BUCKET="$BUCKET"
 POLICY_INDENTED="$(sed 's/^/        /' "$GEN/gallery-service-policy.json")"
 render "$AWS_DIR/cluster.yaml.tpl" "$GEN/cluster.yaml" CLUSTER="$CLUSTER" AWS_REGION="$AWS_REGION" \
-  K8S_VERSION="$K8S_VERSION" AZ1="$AZ1" AZ2="$AZ2" MY_IP_CIDR="$MY_IP_CIDR" GALLERY_POLICY_INDENTED="$POLICY_INDENTED"
+  K8S_VERSION="$K8S_VERSION" AZ1="$AZ1" AZ2="$AZ2" MY_IP_CIDR="$MY_IP_CIDR" GALLERY_POLICY_INDENTED="$POLICY_INDENTED" \
+  BOUNDARY_ARN="$(boundary_arn "$ACCOUNT_ID")"
 echo "  rendered $GEN/cluster.yaml"
 
 say "create cluster"

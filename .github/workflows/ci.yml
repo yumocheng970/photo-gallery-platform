@@ -63,6 +63,7 @@ jobs:
           for f in scripts/aws/*.sh; do bash -n "$f"; done
           scripts/aws/dry-run-all.sh > /dev/null
           scripts/aws/test-teardown.sh
+          scripts/aws/render-operator-policies.sh   # IAM documents: valid JSON, within size limits
           echo "AWS dry-run and simulated teardown tests OK"
       - name: Check CD workflow and scripts (offline, no credentials)
         run: |

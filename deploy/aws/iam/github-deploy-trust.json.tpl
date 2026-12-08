@@ -9,7 +9,8 @@
       "Condition": {
         "StringEquals": {
           "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
-          "token.actions.githubusercontent.com:sub": "repo:${GITHUB_REPO}:environment:${GITHUB_ENVIRONMENT}"
+          "token.actions.githubusercontent.com:sub": "repo:${GITHUB_REPO}:environment:${GITHUB_ENVIRONMENT}",
+          "token.actions.githubusercontent.com:ref": "refs/heads/main"
         }
       }
     }

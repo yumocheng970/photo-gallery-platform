@@ -37,8 +37,9 @@ Runs never overlap (`concurrency: cd-aws-demo`) and are never cancelled half-way
 |---|---|---|
 | Trigger | `workflow_dispatch` only, `main` only | Nothing deploys on push. [`check-workflow-policy.sh`](../scripts/cd/check-workflow-policy.sh) fails CI if a push trigger is ever added |
 | Approval | GitHub Environment `aws-demo` with required reviewers | The approval happens before the job starts, so before any credentials exist |
-| AWS identity | OIDC → role `photo-gallery-github-deploy`, trust condition `sub = repo:<owner>/<repo>:environment:aws-demo`, `aud = sts.amazonaws.com`, max session 1 h | Only jobs of this repository running in that Environment can assume it: not other branches' jobs outside the Environment, not forks, not other repositories |
+| AWS identity | OIDC → role `photo-gallery-github-deploy`, trust conditions `sub = repo:<owner>/<repo>:environment:aws-demo`, `ref = refs/heads/main`, `aud = sts.amazonaws.com`, max session 1 h | Only jobs of this repository, running in that Environment, from `main`, can assume it: not forks, not other repositories. The `ref` condition was added after an IAM Access Analyzer warning, so `main` is enforced by AWS too, not only by the Environment's branch rule (whether IAM evaluates `ref` for GitHub tokens is unverified until a live run) |
 | AWS permissions | [`github-deploy-policy.json.tpl`](../deploy/aws/iam/github-deploy-policy.json.tpl): `ecr:GetAuthorizationToken` (AWS offers no resource scoping for it); push/describe on the **3 named** ECR repositories; `eks:DescribeCluster` on **this cluster** | Enough to push images and build a kubeconfig, nothing else. No IAM, S3, EC2 or Lambda actions, and no wildcard actions |
+| Permissions boundary | Every project role (the GitHub role and all roles eksctl creates: cluster, node group, IRSA, vpc-cni add-on) carries [`photo-gallery-role-boundary`](../deploy/aws/iam/role-boundary-policy.json.tpl): EC2/ELB/autoscaling, cluster reads, image pulls, image pushes to the 3 repos, the project bucket. **No IAM (except the ELB service-linked role) and no `sts:AssumeRole`** | A role's effective permissions are the intersection of its policies and its boundary, so whatever policy a role gets, it can't do IAM or reach other roles |
 | Optional | [`github-deploy-endpoint-policy.json.tpl`](../deploy/aws/iam/github-deploy-endpoint-policy.json.tpl): `eks:UpdateClusterConfig` + `eks:DescribeUpdate` on this cluster, only with `--with-endpoint-access` | Needed only for `temporary-runner-ip`. `UpdateClusterConfig` can change more than the allow-list (for example logging or endpoint access), which is why it is opt-in |
 | Kubernetes identity | EKS **access entry** mapping the role to group `photo-gallery-deployers`, with **no EKS access policy** ([`45-cd-access.sh`](../scripts/aws/45-cd-access.sh)); the cluster uses `authenticationMode: API_AND_CONFIG_MAP` | Access entries are managed through the EKS API instead of editing `aws-auth`, and disappear with the cluster |
 | Kubernetes permissions | [`cd-rbac.yaml`](../deploy/k8s/eks/cd-rbac.yaml): in namespace `photo-gallery` only, `get`/`patch` on the 3 named Deployments, `list`/`watch` Deployments and ReplicaSets, read pods, events and logs, `get services/proxy` on `gateway:http` and `gallery-service:http` | No Secrets, ConfigMaps, `exec`, or other namespaces |
@@ -108,13 +109,31 @@ fake-AWS test.
 None of these have been done. Run them in this order, and only for an approved, time-boxed demo, because steps
 3–4 bring back the hourly cost of the cluster (about $0.31/h, see `aws-phase7-plan.md`).
 
-**IAM (needs IAM permissions; `pgp-dev` no longer has them, so grant them yourself or run this as an admin):**
+**Operator permissions (you, in the IAM console; never done by Claude):**
+
+0. `scripts/aws/render-operator-policies.sh` renders two customer-managed policies into the git-ignored
+   `deploy/aws/.generated/` (they contain the account ID). Create them in the console **boundary first**, with these exact names:
+   - `photo-gallery-role-boundary` ← `role-boundary-policy.json`
+   - `photo-gallery-temporary-operator` ← `operator-temporary-policy.json`. This is eksctl's documented
+     minimum ("IamLimitedAccess" and "EksAllAccess"), tightened as follows. It may create or change project roles
+     (`eksctl-photo-gallery-*`, `photo-gallery-*`) **only if they carry the boundary**; attach only an allow-list of
+     AWS-managed EKS/ECR/SSM policies plus `eksctl-*`; `PassRole` only to `eks.amazonaws.com` and
+     `ec2.amazonaws.com`; it **cannot** remove or replace a boundary or edit any policy version; it has ECR and S3
+     write access only to the project's repositories and bucket. Reads come from `ReadOnlyAccess`.
+
+   Attach `photo-gallery-temporary-operator`, `AmazonEC2FullAccess` and `AWSCloudFormationFullAccess` (eksctl's
+   documented minimum) to the operator user for the session, and keep `ReadOnlyAccess`. Remaining breadth:
+   `AmazonEC2FullAccess` and `eks:*` can create EC2/EKS resources anywhere in the account (a cost risk), but they
+   can't escalate IAM, because `PassRole` only reaches roles that carry the boundary. This policy does not support
+   `50-lambda.sh` (Lambda role/`PassRole` to Lambda), which the CD test does not need.
+
+**IAM for CD:**
 1. Add to your git-ignored `deploy/aws/config.env`: `GITHUB_REPO=yumocheng970/photo-gallery-platform`,
    `GITHUB_ENVIRONMENT=aws-demo`, and `CD_ENDPOINT_ACCESS=yes` only if you want `temporary-runner-ip`.
 2. Review the dry run: `scripts/aws/15-github-oidc.sh` (prints the OIDC provider, role, trust and policy; the
    rendered JSON is in `deploy/aws/.generated/github-deploy-*.json`). Then, if approved:
    `CONFIRM_AWS=yes scripts/aws/15-github-oidc.sh`. It creates the GitHub OIDC provider (free), the role and its
-   inline policy. Both are free and can stay between demos.
+   inline policy; the role carries the permissions boundary. Both are free.
 
 **AWS demo environment (costs money; same gates as Phase 7):**
 3. `CONFIRM_AWS=yes` `10-base` → `20-cluster` → `30-network` → `40-k8s` (also applies `cd-rbac.yaml`). The
@@ -135,3 +154,14 @@ None of these have been done. Run them in this order, and only for an approved, 
    GitHub role is listed as a *free* leftover ("IAM roles photo-gallery-*"); remove it with
    `CONFIRM_AWS=yes scripts/aws/15-github-oidc.sh --delete`, which keeps the OIDC provider if another role still
    trusts it. If `temporary-runner-ip` was used and the run was killed, check `publicAccessCidrs` before teardown.
+8. Then, in the console: detach the three session policies from the operator user, delete
+   `photo-gallery-temporary-operator`, and delete `photo-gallery-role-boundary` last (only once no role uses it).
+
+Validation of these IAM documents (offline and read-only, before any were created):
+- **IAM Access Analyzer `ValidatePolicy`:** no findings on the operator, boundary and GitHub deploy policies. The
+  GitHub trust policy has only a generic audience SUGGESTION.
+- **Boundary coverage:** the gallery-service and GitHub policies, and the AWS-managed policies eksctl attaches
+  (fetched read-only), all fit inside the boundary. The exceptions are two
+  `AmazonEC2ContainerRegistryPullOnly` actions for features this project doesn't use (pull-through cache, ECR
+  bearer-token sign-in).
+- **eksctl:** `eksctl create cluster --dry-run` accepts the rendered config, with the boundary on all four roles.

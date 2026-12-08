@@ -64,7 +64,7 @@ fi
 
 say "role $ROLE (max session 1 h)"
 if [[ "$(query NONE aws iam get-role --role-name "$ROLE" --query Role.RoleName --output text 2>/dev/null || echo NONE)" == NONE ]]; then
-  run aws iam create-role --role-name "$ROLE" --max-session-duration 3600 \
+  run aws iam create-role --role-name "$ROLE" --max-session-duration 3600 --permissions-boundary "$(boundary_arn "$ACCOUNT_ID")" \
     --assume-role-policy-document "file://$GEN/github-deploy-trust.json" --tags "$TAG_KV" --query Role.Arn --output text
 else
   run aws iam update-assume-role-policy --role-name "$ROLE" --policy-document "file://$GEN/github-deploy-trust.json"

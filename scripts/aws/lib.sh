@@ -85,6 +85,8 @@ load_state() {
 
 account_id() { query 123456789012 aws sts get-caller-identity --query Account --output text; }
 bucket_name() { echo "photo-gallery-demo-$1-$AWS_REGION"; }   # account-scoped => globally unique
+# Permissions boundary every project role must carry (created by the developer; deploy/aws/iam/role-boundary-policy.json.tpl)
+boundary_arn() { echo "arn:aws:iam::$1:policy/photo-gallery-role-boundary"; }
 image_tag() {
   if [[ -n "${TAG:-}" ]]; then echo "$TAG"; return; fi
   local t; t="$(git -C "$ROOT" rev-parse --short HEAD)"

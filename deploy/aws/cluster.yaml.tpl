@@ -24,14 +24,19 @@ vpc:
 accessConfig:
   authenticationMode: API_AND_CONFIG_MAP   # EKS access entries (CD role, scripts/aws/45-cd-access.sh) + eksctl's node mapping
 
+# Every IAM role eksctl creates carries the permissions boundary ${BOUNDARY_ARN}
+# (deploy/aws/iam/role-boundary-policy.json.tpl). The temporary operator policy only allows creating or changing
+# project roles that have it, so a created role can never hold more than the boundary (no IAM, no sts:AssumeRole).
 iam:
   withOIDC: true                     # IRSA
+  serviceRolePermissionsBoundary: "${BOUNDARY_ARN}"
   serviceAccounts:
     - metadata:
         name: gallery-service
         namespace: photo-gallery
       roleName: ${CLUSTER}-gallery-service
       roleOnly: true                 # the ServiceAccount itself comes from deploy/k8s/eks (annotated with this role)
+      permissionsBoundary: "${BOUNDARY_ARN}"
       attachPolicy:
 ${GALLERY_POLICY_INDENTED}
       tags:
@@ -50,10 +55,19 @@ managedNodeGroups:
     privateNetworking: false         # public subnets + public IPv4 (COST: $$0.005/h each); no NAT needed
     disableIMDSv1: true
     disablePodIMDS: true             # Pods cannot borrow the node role; S3 access only through IRSA
+    iam:
+      instanceRolePermissionsBoundary: "${BOUNDARY_ARN}"
     labels:
       project: photo-gallery
     tags:
       project: photo-gallery
+
+# Declared explicitly only to put the boundary on the vpc-cni IRSA role eksctl creates (withOIDC); the other
+# default add-ons (kube-proxy, coredns, metrics-server) are still installed by eksctl as before.
+addons:
+  - name: vpc-cni
+    attachPolicyARNs: ["arn:aws:iam::aws:policy/AmazonEKS_CNI_Policy"]
+    permissionsBoundary: "${BOUNDARY_ARN}"
 
 cloudWatch:
   clusterLogging:
